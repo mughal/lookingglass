@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::model::*;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS scan_runs (
@@ -70,6 +70,17 @@ CREATE TABLE IF NOT EXISTS urls (
     tracking_params TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_urls_domain ON urls(run_id, domain_id);
+
+-- Full-text index over the URL table above. External content: the index
+-- holds no copy of the text, only the terms, and reads rows back from `urls`.
+-- It is filled as each profile is written and rebuilt after a purge.
+CREATE VIRTUAL TABLE IF NOT EXISTS urls_fts USING fts5(
+    title,
+    url,
+    content='urls',
+    content_rowid='id',
+    tokenize="unicode61 remove_diacritics 2"
+);
 
 CREATE TABLE IF NOT EXISTS cookies (
     id            INTEGER PRIMARY KEY,
@@ -216,6 +227,12 @@ fn upgrade(conn: &Connection) -> Result<()> {
     }
     // v2: findings carry the suggested action alongside the description.
     let _ = conn.execute_batch("ALTER TABLE findings ADD COLUMN action TEXT");
+
+    // v3: a full-text index over the URLs. The table itself is created by the
+    // schema above; fill it from whatever URLs an earlier build already stored.
+    if have < 3 {
+        let _ = conn.execute_batch("INSERT INTO urls_fts(urls_fts) VALUES('rebuild')");
+    }
     Ok(())
 }
 
@@ -408,6 +425,15 @@ impl Store {
                         tp
                     ])?;
                 }
+
+                // Index what was just written. A profile is written once per
+                // run, so this adds each row exactly once.
+                tx.execute(
+                    "INSERT INTO urls_fts(rowid, title, url)
+                     SELECT id, COALESCE(title, ''), url FROM urls
+                     WHERE run_id = ?1 AND profile_id = ?2",
+                    params![run_id, profile_id],
+                )?;
             }
 
             let mut stmt = tx.prepare(
@@ -556,6 +582,10 @@ impl Store {
                 .execute("DELETE FROM urls WHERE run_id = ?1", params![id])?,
             None => self.conn.execute("DELETE FROM urls", [])?,
         };
+        // The index reads its rows from `urls`, so it has to be rebuilt once
+        // those rows are gone; otherwise a search would hit missing content.
+        self.conn
+            .execute_batch("INSERT INTO urls_fts(urls_fts) VALUES('rebuild')")?;
         self.conn.execute_batch("VACUUM")?;
         Ok(n)
     }

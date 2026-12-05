@@ -193,6 +193,78 @@ pub fn top_actions(findings: &[FindingView], max: usize) -> Vec<&FindingView> {
     out
 }
 
+/// One page the full-text index matched.
+#[derive(Debug, Clone)]
+pub struct UrlHit {
+    pub url: String,
+    pub title: String,
+    pub host: String,
+    pub visits: i64,
+    pub last_visit: Option<i64>,
+    pub tracking_params: String,
+}
+
+/// Turn what someone typed into an FTS5 query.
+///
+/// Typed text is not query syntax: a stray quote or a bare `OR` would be a
+/// syntax error, and `AND`/`NEAR` would quietly mean something the person did
+/// not ask for. So every word is reduced to its letters and digits, quoted as
+/// a literal, and given a trailing `*` so a word matches as you type it.
+/// Words are joined with AND: every one of them has to appear.
+pub fn fts_query(text: &str) -> Option<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        terms.push(format!("\"{}\"*", word.to_lowercase()));
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" AND "))
+    }
+}
+
+/// Pages in one scan whose title or URL matches, best match first.
+///
+/// Only runs against scans that kept their URLs; after `purge-urls` there is
+/// nothing to search, which the caller reports rather than treating as empty.
+pub fn search_urls(
+    conn: &Connection,
+    run_id: i64,
+    text: &str,
+    limit: usize,
+) -> Result<Vec<UrlHit>> {
+    let Some(query) = fts_query(text) else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn.prepare(
+        "SELECT u.url, COALESCE(u.title, ''), COALESCE(d.host, ''), u.visit_count,
+                u.last_visit, COALESCE(u.tracking_params, '')
+         FROM urls_fts f
+         JOIN urls u ON u.id = f.rowid
+         JOIN domains d ON d.id = u.domain_id
+         WHERE urls_fts MATCH ?1 AND u.run_id = ?2
+         ORDER BY bm25(urls_fts, 8.0, 1.0), u.visit_count DESC
+         LIMIT ?3",
+    )?;
+    let rows = stmt
+        .query_map(params![query, run_id, limit as i64], |r| {
+            Ok(UrlHit {
+                url: r.get(0)?,
+                title: r.get(1)?,
+                host: r.get(2)?,
+                visits: r.get(3)?,
+                last_visit: r.get(4)?,
+                tracking_params: r.get(5)?,
+            })
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(rows)
+}
+
 pub fn run_info(conn: &Connection, run_id: i64) -> Result<RunInfo> {
     let info = conn.query_row(
         "SELECT id, started_at, finished_at, tool_version, COALESCE(machine, ''), profiles_scanned, warnings
@@ -579,4 +651,66 @@ pub fn url_count(conn: &Connection, run_id: i64) -> Result<i64> {
         |r| r.get(0),
     )?;
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_text_becomes_a_prefix_query() {
+        assert_eq!(fts_query("bank"), Some("\"bank\"*".to_string()));
+        assert_eq!(
+            fts_query("Health Insurance"),
+            Some("\"health\"* AND \"insurance\"*".to_string())
+        );
+    }
+
+    #[test]
+    fn query_syntax_in_the_box_is_not_query_syntax() {
+        // A quote, an operator or a bare parenthesis would be a syntax error
+        // against FTS5; they come back as ordinary words.
+        assert_eq!(
+            fts_query("\"drop OR (table)"),
+            Some("\"drop\"* AND \"or\"* AND \"table\"*".to_string())
+        );
+        assert_eq!(fts_query("web.facebook.com"), Some("\"web\"* AND \"facebook\"* AND \"com\"*".to_string()));
+    }
+
+    #[test]
+    fn nothing_searchable_is_no_query() {
+        assert_eq!(fts_query("   "), None);
+        assert_eq!(fts_query("*?!"), None);
+    }
+
+    #[test]
+    fn search_finds_a_page_by_title_or_url() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE domains (id INTEGER PRIMARY KEY, host TEXT);
+             CREATE TABLE urls (id INTEGER PRIMARY KEY, run_id INTEGER, profile_id INTEGER,
+                 domain_id INTEGER, url TEXT, title TEXT, visit_count INTEGER, last_visit INTEGER,
+                 tracking_params TEXT);
+             CREATE VIRTUAL TABLE urls_fts USING fts5(title, url, content='urls',
+                 content_rowid='id', tokenize=\"unicode61 remove_diacritics 2\");
+             INSERT INTO domains VALUES (1, 'example.test');
+             INSERT INTO urls VALUES (1, 7, 1, 1, 'https://example.test/loans', 'Personal loan rates', 3, NULL, NULL);
+             INSERT INTO urls VALUES (2, 7, 1, 1, 'https://example.test/cats', 'Cat pictures', 9, NULL, NULL);
+             INSERT INTO urls_fts(rowid, title, url) SELECT id, title, url FROM urls;",
+        )
+        .unwrap();
+
+        let by_title = search_urls(&conn, 7, "loan", 10).unwrap();
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_title[0].url, "https://example.test/loans");
+
+        let by_url = search_urls(&conn, 7, "cats", 10).unwrap();
+        assert_eq!(by_url.len(), 1);
+        assert_eq!(by_url[0].title, "Cat pictures");
+
+        // A different scan holds none of these rows.
+        assert!(search_urls(&conn, 8, "loan", 10).unwrap().is_empty());
+        // And an empty box asks nothing.
+        assert!(search_urls(&conn, 7, "  ", 10).unwrap().is_empty());
+    }
 }

@@ -49,6 +49,8 @@ enum Tab {
     Overview,
     Findings,
     Domains,
+    /// Full-text search over the page titles and URLs this scan kept.
+    Search,
     Cookies,
     Storage,
     Extensions,
@@ -103,6 +105,11 @@ struct App {
     worker: Option<Receiver<Msg>>,
     detail_host: Option<String>,
     detail_urls: Vec<views::UrlRow>,
+    /// The search box's last answer, kept so the query runs on a change
+    /// rather than on every frame.
+    search_hits: Vec<views::UrlHit>,
+    search_query: String,
+    search_run: Option<i64>,
 }
 
 impl Tab {
@@ -113,6 +120,7 @@ impl Tab {
             Tab::Overview => "\u{1F4CA}",   // bar chart
             Tab::Findings => "\u{26A0}",    // warning sign
             Tab::Domains => "\u{1F310}",    // globe
+            Tab::Search => "\u{1F50D}",     // magnifier
             Tab::Cookies => "\u{1F36A}",    // cookie
             Tab::Storage => "\u{1F4E6}",    // package
             Tab::Extensions => "\u{1F527}", // wrench
@@ -127,6 +135,7 @@ impl Tab {
             Tab::Overview => "Overview",
             Tab::Findings => "Findings",
             Tab::Domains => "Domains",
+            Tab::Search => "Search",
             Tab::Cookies => "Cookies",
             Tab::Storage => "Site storage",
             Tab::Extensions => "Extensions",
@@ -136,10 +145,11 @@ impl Tab {
         }
     }
 
-    const ALL: [Tab; 8] = [
+    const ALL: [Tab; 9] = [
         Tab::Overview,
         Tab::Findings,
         Tab::Domains,
+        Tab::Search,
         Tab::Cookies,
         Tab::Storage,
         Tab::Extensions,
@@ -172,6 +182,9 @@ impl App {
             worker: None,
             detail_host: None,
             detail_urls: Vec::new(),
+            search_hits: Vec::new(),
+            search_query: String::new(),
+            search_run: None,
         };
         match Store::open(&app.db_path) {
             Ok(store) => {
@@ -217,6 +230,8 @@ impl App {
         self.run_id = Some(run_id);
         self.detail_host = None;
         self.detail_urls.clear();
+        // Answers belong to the scan they came from.
+        self.search_run = None;
     }
 
     fn start_scan(&mut self) {
@@ -359,6 +374,7 @@ impl eframe::App for App {
             Tab::Overview => self.ui_overview(ui),
             Tab::Findings => self.ui_findings(ui),
             Tab::Domains => self.ui_domains(ui),
+            Tab::Search => self.ui_search(ui),
             Tab::Cookies => self.ui_cookies(ui),
             Tab::Storage => self.ui_storage(ui),
             Tab::Extensions => self.ui_extensions(ui),
@@ -478,12 +494,22 @@ impl App {
 
             ui.separator();
 
-            // One search box for every table, rather than one per view.
-            ui.label(egui::RichText::new("\u{1F50D}").size(ICON - 3.0))
-                .on_hover_text("Filter the current view");
+            // One search box for every table, rather than one per view. On
+            // the Search tab it is a query over the stored pages instead.
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new("\u{1F50D}").size(ICON - 3.0))
+                        .frame(self.tab == Tab::Search),
+                )
+                .on_hover_text("Search page titles and URLs from this scan")
+                .clicked()
+            {
+                self.tab = Tab::Search;
+            }
             let hint = match self.tab {
                 Tab::Cookies => "domain or cookie name",
                 Tab::Domains => "domain or operator",
+                Tab::Search => "words in a page title or URL",
                 _ => "filter",
             };
             ui.add(
@@ -700,6 +726,7 @@ impl App {
             Tab::Overview => return None,
             Tab::Findings => d.findings.len(),
             Tab::Domains => d.domains.len(),
+            Tab::Search => return None,
             Tab::Cookies => d.cookies.len(),
             Tab::Storage => d.storage.len(),
             Tab::Extensions => d.extensions.len(),
@@ -1023,6 +1050,134 @@ impl App {
 
         if let Some(id) = want {
             self.load_run(id);
+        }
+    }
+
+    /// Full-text search over the titles and URLs this scan kept.
+    ///
+    /// The index is SQLite's own FTS5, so the query is answered by the store
+    /// rather than by scanning rows in memory, and it stays instant as the
+    /// history grows. It searches the scan being viewed: the same pages are in
+    /// every scan, and searching all of them would return each page many times.
+    fn ui_search(&mut self, ui: &mut egui::Ui) {
+        let Some(run_id) = self.run_id else {
+            ui.label("Nothing scanned yet.");
+            return;
+        };
+
+        // Re-run only when the box or the scan changed.
+        if self.search_query != self.filter || self.search_run != Some(run_id) {
+            self.search_query = self.filter.clone();
+            self.search_run = Some(run_id);
+            self.search_hits = match &self.store {
+                Some(store) => views::search_urls(&store.conn, run_id, &self.filter, 500)
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+        }
+
+        if self.data.url_count == 0 {
+            ui.add_space(4.0);
+            ui.label(
+                "This scan kept domain totals only, so there are no pages to search. Turn on \
+                 \u{201C}Keep full URLs\u{201D} in the scan options and run a scan \u{2014} or pick a scan \
+                 that still has its URLs.",
+            );
+            return;
+        }
+
+        ui.add_space(4.0);
+        if self.filter.trim().is_empty() {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Type in the search box above to look through the {} pages scan {run_id} \
+                     kept. Every word has to appear, and a word matches from its start.",
+                    self.data.url_count
+                ))
+                .weak(),
+            );
+            return;
+        }
+
+        let hits = self.search_hits.len();
+        ui.label(
+            egui::RichText::new(if hits == 500 {
+                format!("First 500 matches in scan {run_id} \u{2014} narrow the words to see fewer")
+            } else {
+                format!("{hits} page(s) in scan {run_id} \u{2014} click a URL to copy it")
+            })
+            .weak()
+            .small(),
+        );
+        ui.add_space(4.0);
+
+        let rows = self.search_hits.clone();
+        let mut copied: Option<String> = None;
+
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .column(Column::auto().at_least(300.0))
+            .column(Column::auto().at_least(160.0))
+            .column(Column::auto().at_least(60.0))
+            .column(Column::auto().at_least(120.0))
+            .column(Column::remainder())
+            .header(20.0, |mut h| {
+                for label in ["Page", "Domain", "Visits", "Last visit", "URL"] {
+                    h.col(|ui| {
+                        ui.strong(label);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(20.0, rows.len(), |mut row| {
+                    let hit = &rows[row.index()];
+                    row.col(|ui| {
+                        // Rows are one line high, so text is cut to the column
+                        // rather than wrapped out of its row. The whole of it
+                        // is a hover away.
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        let title = if hit.title.is_empty() {
+                            "(no title)"
+                        } else {
+                            hit.title.as_str()
+                        };
+                        ui.label(title).on_hover_text(title);
+                    });
+                    row.col(|ui| {
+                        ui.label(&hit.host);
+                    });
+                    row.col(|ui| {
+                        ui.label(hit.visits.to_string());
+                    });
+                    row.col(|ui| {
+                        ui.label(fmt_ts(hit.last_visit));
+                    });
+                    row.col(|ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        let text = if hit.tracking_params.is_empty() {
+                            egui::RichText::new(&hit.url)
+                        } else {
+                            egui::RichText::new(&hit.url).color(severity_color(ui, "medium"))
+                        };
+                        let hover = if hit.tracking_params.is_empty() {
+                            format!("{}\n\nClick to copy", hit.url)
+                        } else {
+                            format!(
+                                "{}\n\nCarries tracking parameters: {}\nClick to copy",
+                                hit.url, hit.tracking_params
+                            )
+                        };
+                        if ui.link(text).on_hover_text(hover).clicked() {
+                            copied = Some(hit.url.clone());
+                        }
+                    });
+                });
+            });
+
+        if let Some(url) = copied {
+            ui.ctx().copy_text(url);
+            self.status = "URL copied to the clipboard.".into();
         }
     }
 

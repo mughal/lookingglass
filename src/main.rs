@@ -29,6 +29,7 @@ USAGE
     lookingglass scan [options]       Scan now, write the database, print a summary
     lookingglass report [options]     Write an HTML report from the last scan
     lookingglass profiles             List the browser profiles that would be read
+    lookingglass search <words>       Search page titles and URLs from the last scan
     lookingglass purge-urls [opts]    Delete the full-URL detail table, keep aggregates
     lookingglass where                Print the database path
 
@@ -37,6 +38,7 @@ OPTIONS
     --run <id>      Which scan to report on (default: the most recent)
     --html <path>   Write a standalone HTML report here
     --open          Open the HTML report when it is written
+    --limit <n>     How many search results to print (default 40)
     --no-urls       Do not keep full URLs; store domain-level aggregates only
     --no-registry   Skip registry values
     --no-storage    Skip the site-storage inventory
@@ -48,7 +50,10 @@ Nothing in this tool writes to a browser profile or to the registry.
 struct Args {
     command: String,
     db: PathBuf,
+    /// Anything on the line that is not an option: the words to search for.
+    words: Vec<String>,
     run: Option<i64>,
+    limit: usize,
     html: Option<PathBuf>,
     open: bool,
     no_urls: bool,
@@ -69,7 +74,9 @@ fn parse_args() -> Result<Args> {
     let mut args = Args {
         command,
         db: db::default_db_path(),
+        words: Vec::new(),
         run: None,
+        limit: 40,
         html: None,
         open: false,
         no_urls: false,
@@ -100,9 +107,15 @@ fn parse_args() -> Result<Args> {
             "--no-urls" => args.no_urls = true,
             "--no-registry" => args.no_registry = true,
             "--no-storage" => args.no_storage = true,
+            "--limit" => {
+                i += 1;
+                let Some(v) = raw.get(i) else { bail!("--limit needs a number") };
+                args.limit = v.parse()?;
+            }
             "--quiet" => args.quiet = true,
             "-h" | "--help" => args.command = "help".into(),
-            other => bail!("unknown option {other}"),
+            other if other.starts_with('-') => bail!("unknown option {other}"),
+            other => args.words.push(other.to_string()),
         }
         i += 1;
     }
@@ -172,6 +185,7 @@ fn main() -> Result<()> {
         }
         "scan" => cmd_scan(&args),
         "report" => cmd_report(&args),
+        "search" => cmd_search(&args),
         "purge-urls" => {
             let mut store = db::Store::open(&args.db)?;
             let n = store.purge_urls(args.run)?;
@@ -270,6 +284,63 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         out.push(line);
     }
     out
+}
+
+fn cmd_search(args: &Args) -> Result<()> {
+    let text = args.words.join(" ");
+    if text.trim().is_empty() {
+        bail!("say what to look for, e.g. `lookingglass search insurance quote`");
+    }
+    let store = db::Store::open(&args.db)?;
+    let run_id = match args.run {
+        Some(id) => id,
+        None => match store.latest_run()? {
+            Some(id) => id,
+            None => bail!("no completed scan in {} — run `lookingglass scan` first", args.db.display()),
+        },
+    };
+
+    let kept = views::url_count(&store.conn, run_id).unwrap_or(0);
+    if kept == 0 {
+        println!(
+            "Scan {run_id} kept domain totals only, so there are no pages to search. \
+             Scan without --no-urls, or pick a scan with --run."
+        );
+        return Ok(());
+    }
+
+    // Ask for one more than will be printed, so a full page can say so
+    // instead of claiming that is all there is.
+    let mut hits = views::search_urls(&store.conn, run_id, &text, args.limit + 1)?;
+    let more = hits.len() > args.limit;
+    hits.truncate(args.limit);
+    if more {
+        println!(
+            "First {} of the pages in scan {run_id} matching \"{text}\" \
+             (of {kept} kept) — raise --limit to see more",
+            hits.len()
+        );
+    } else {
+        println!(
+            "{} of the {kept} page(s) in scan {run_id} match \"{text}\"",
+            hits.len()
+        );
+    }
+    for h in &hits {
+        let title = if h.title.is_empty() { "(no title)" } else { &h.title };
+        println!("\n  {title}");
+        println!("  {}", h.url);
+        let mut note = format!(
+            "  {} visit(s), last {}",
+            h.visits,
+            crate::util::fmt_ts(h.last_visit)
+        );
+        if !h.tracking_params.is_empty() {
+            note.push_str(&format!(", tracking parameters: {}", h.tracking_params));
+        }
+        println!("{note}");
+    }
+    Ok(())
 }
 
 fn cmd_report(args: &Args) -> Result<()> {

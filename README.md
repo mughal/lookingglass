@@ -113,6 +113,19 @@ registry.
 The tracker list in `data/trackers.tsv` is editable: `host`, `owner`, `category`,
 tab-separated.
 
+## Searching what was kept
+
+`lookingglass search insurance quote` looks through the page titles and URLs of
+the last scan, and the **Search** view does the same in the app. It is SQLite's
+own FTS5 index over the `urls` table, built as each profile is written, so the
+answer comes back in milliseconds however long the history gets. Every word has
+to appear and each one matches from its start, so `face` finds `facebook`.
+Whatever you type is treated as words, never as query syntax.
+
+The index holds no second copy of the text — it reads rows back from `urls` —
+so `purge-urls` takes the searchable text away with the URLs, and the view says
+so rather than looking empty.
+
 ## Comparing scans
 
 Every scan is kept. The navigation pane lists the recent ones, and **All scans**
