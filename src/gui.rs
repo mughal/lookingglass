@@ -1,4 +1,5 @@
-//! The desktop app: one window, a tab per view, and a scan button.
+//! The desktop app: an icon toolbar across the top, an Explorer-style
+//! navigation pane down the left, and the selected view filling the rest.
 //!
 //! Scanning runs on a worker thread with its own database connection, so the
 //! window stays responsive and progress appears as it happens.
@@ -16,9 +17,19 @@ use crate::views;
 pub fn run(db_path: PathBuf) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1240.0, 820.0])
-            .with_min_inner_size([900.0, 600.0])
+            // Open maximized: that is the one size guaranteed to fit the
+            // monitor's working area, whatever the screen and whatever the
+            // taskbar takes. Centring alone was not enough — it measures the
+            // full screen height, so on a 1366x768 laptop the window still
+            // ended up behind the taskbar.
+            .with_maximized(true)
+            // The size the window restores to when un-maximized, kept small
+            // enough for a 768-tall screen.
+            .with_inner_size([1060.0, 600.0])
+            .with_min_inner_size([720.0, 480.0])
+            .with_clamp_size_to_monitor_size(true)
             .with_title("Looking Glass — local browser privacy audit"),
+        centered: true,
         ..Default::default()
     };
 
@@ -73,11 +84,54 @@ struct App {
     filter: String,
     trackers_only: bool,
     unvisited_only: bool,
+    /// Navigation pane shown as icons only, like a collapsed Explorer pane.
+    nav_collapsed: bool,
     status: String,
     log: Vec<String>,
     worker: Option<Receiver<Msg>>,
     detail_host: Option<String>,
     detail_urls: Vec<views::UrlRow>,
+}
+
+impl Tab {
+    /// Icon, label. Icons are drawn from the fonts egui bundles, so no extra
+    /// font or image assets are needed.
+    fn icon(self) -> &'static str {
+        match self {
+            Tab::Overview => "\u{1F4CA}",   // bar chart
+            Tab::Findings => "\u{26A0}",    // warning sign
+            Tab::Domains => "\u{1F310}",    // globe
+            Tab::Cookies => "\u{1F36A}",    // cookie
+            Tab::Storage => "\u{1F4E6}",    // package
+            Tab::Extensions => "\u{1F527}", // wrench
+            Tab::Registry => "\u{1F3F7}",   // label
+            Tab::Profiles => "\u{1F464}",   // person
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Overview => "Overview",
+            Tab::Findings => "Findings",
+            Tab::Domains => "Domains",
+            Tab::Cookies => "Cookies",
+            Tab::Storage => "Site storage",
+            Tab::Extensions => "Extensions",
+            Tab::Registry => "Registry",
+            Tab::Profiles => "Profiles",
+        }
+    }
+
+    const ALL: [Tab; 8] = [
+        Tab::Overview,
+        Tab::Findings,
+        Tab::Domains,
+        Tab::Cookies,
+        Tab::Storage,
+        Tab::Extensions,
+        Tab::Registry,
+        Tab::Profiles,
+    ];
 }
 
 impl App {
@@ -93,6 +147,7 @@ impl App {
             filter: String::new(),
             trackers_only: false,
             unvisited_only: false,
+            nav_collapsed: false,
             status: String::new(),
             log: Vec::new(),
             worker: None,
@@ -251,91 +306,25 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.pump_worker(ui.ctx());
 
-        egui::Panel::top("top").show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("Looking Glass");
-                ui.separator();
+        egui::Panel::top("toolbar").show(ui, |ui| self.ui_toolbar(ui));
 
-                let scanning = self.worker.is_some();
-                if ui
-                    .add_enabled(!scanning, egui::Button::new("Scan now"))
-                    .clicked()
-                {
-                    self.start_scan();
-                }
-                if scanning {
-                    ui.spinner();
-                }
-
-                ui.separator();
-                ui.checkbox(&mut self.opts.keep_urls, "keep full URLs")
-                    .on_hover_text(
-                        "Off: store only per-domain totals. On: keep a URL table you can drill \
-                         into and purge later.",
-                    );
-                ui.checkbox(&mut self.opts.include_storage, "site storage");
-                ui.checkbox(&mut self.opts.include_registry, "registry");
-
-                ui.separator();
-                let has_run = self.run_id.is_some();
-                if ui
-                    .add_enabled(has_run, egui::Button::new("Export HTML"))
-                    .clicked()
-                {
-                    self.export_html();
-                }
-                if ui
-                    .add_enabled(self.data.url_count > 0, egui::Button::new("Purge stored URLs"))
-                    .on_hover_text("Delete the full-URL table; keep domain totals and findings.")
-                    .clicked()
-                {
-                    self.purge_urls();
-                }
-
-                if self.runs.len() > 1 {
-                    ui.separator();
-                    let current = self.run_id.unwrap_or_default();
-                    egui::ComboBox::from_id_salt("run-picker")
-                        .selected_text(format!("scan {current}"))
-                        .show_ui(ui, |ui| {
-                            let ids: Vec<(i64, String)> = self
-                                .runs
-                                .iter()
-                                .map(|r| (r.id, format!("scan {} — {}", r.id, fmt_ts(r.started_at))))
-                                .collect();
-                            for (id, label) in ids {
-                                if ui.selectable_label(current == id, label).clicked() {
-                                    self.load_run(id);
-                                }
-                            }
-                        });
-                }
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                for (tab, label) in [
-                    (Tab::Overview, "Overview"),
-                    (Tab::Findings, "Findings"),
-                    (Tab::Domains, "Domains"),
-                    (Tab::Cookies, "Cookies"),
-                    (Tab::Storage, "Site storage"),
-                    (Tab::Extensions, "Extensions"),
-                    (Tab::Registry, "Registry"),
-                    (Tab::Profiles, "Profiles"),
-                ] {
-                    if ui.selectable_label(self.tab == tab, label).clicked() {
-                        self.tab = tab;
-                    }
-                }
-            });
-            ui.add_space(6.0);
-        });
+        let nav_width = if self.nav_collapsed { 48.0 } else { 186.0 };
+        egui::Panel::left("nav")
+            .resizable(!self.nav_collapsed)
+            .default_size(nav_width)
+            .size_range(if self.nav_collapsed {
+                egui::Rangef::new(48.0, 48.0)
+            } else {
+                egui::Rangef::new(150.0, 320.0)
+            })
+            .show(ui, |ui| self.ui_nav(ui));
 
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
+                if self.worker.is_some() {
+                    ui.spinner();
+                }
                 ui.label(egui::RichText::new(&self.status).weak());
             });
             if self.worker.is_some() {
@@ -356,6 +345,199 @@ impl eframe::App for App {
             Tab::Registry => self.ui_registry(ui),
             Tab::Profiles => self.ui_profiles(ui),
         });
+    }
+}
+
+impl App {
+    /// Icon buttons for the actions, a search box, and the scan being viewed.
+    /// Every icon carries a tooltip, so nothing depends on recognising a glyph.
+    fn ui_toolbar(&mut self, ui: &mut egui::Ui) {
+        const ICON: f32 = 19.0;
+        let button = |glyph: &str| {
+            egui::Button::new(egui::RichText::new(glyph).size(ICON))
+                .min_size(egui::vec2(38.0, 30.0))
+        };
+
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            let scanning = self.worker.is_some();
+
+            if ui
+                .add_enabled(!scanning, button("\u{25B6}"))
+                .on_hover_text("Scan now — read every browser profile on this machine")
+                .clicked()
+            {
+                self.start_scan();
+            }
+
+            let has_run = self.run_id.is_some();
+            if ui
+                .add_enabled(has_run, button("\u{1F4C4}"))
+                .on_hover_text("Export this scan as a standalone HTML report, and open it")
+                .clicked()
+            {
+                self.export_html();
+            }
+
+            if ui
+                .add_enabled(self.data.url_count > 0, button("\u{1F5D1}"))
+                .on_hover_text(format!(
+                    "Purge the {} stored full URLs — domain totals and findings are kept",
+                    self.data.url_count
+                ))
+                .clicked()
+            {
+                self.purge_urls();
+            }
+
+            ui.separator();
+
+            ui.menu_button(egui::RichText::new("\u{2699}").size(ICON), |ui| {
+                ui.label(
+                    egui::RichText::new("What the next scan collects")
+                        .weak()
+                        .small(),
+                );
+                ui.checkbox(&mut self.opts.keep_urls, "Keep full URLs")
+                    .on_hover_text(
+                        "Off: store per-domain totals only. On: keep a URL table you can drill \
+                         into, and purge whenever you like.",
+                    );
+                ui.checkbox(&mut self.opts.include_history, "History");
+                ui.checkbox(&mut self.opts.include_cookies, "Cookie metadata");
+                ui.checkbox(&mut self.opts.include_storage, "Site storage");
+                ui.checkbox(&mut self.opts.include_extensions, "Extensions");
+                ui.checkbox(
+                    &mut self.opts.include_data_stores,
+                    "Password and autofill counts",
+                );
+                ui.checkbox(&mut self.opts.include_registry, "Registry values");
+            })
+            .response
+            .on_hover_text("What the next scan collects");
+
+            ui.separator();
+
+            // One search box for every table, rather than one per view.
+            ui.label(egui::RichText::new("\u{1F50D}").size(ICON - 3.0))
+                .on_hover_text("Filter the current view");
+            let hint = match self.tab {
+                Tab::Cookies => "domain or cookie name",
+                Tab::Domains => "domain or operator",
+                _ => "filter",
+            };
+            ui.add(
+                egui::TextEdit::singleline(&mut self.filter)
+                    .hint_text(hint)
+                    .desired_width(190.0),
+            );
+            if !self.filter.is_empty()
+                && ui
+                    .small_button(egui::RichText::new("\u{2716}"))
+                    .on_hover_text("Clear the filter")
+                    .clicked()
+            {
+                self.filter.clear();
+            }
+
+            if self.runs.len() > 1 {
+                ui.separator();
+                let current = self.run_id.unwrap_or_default();
+                egui::ComboBox::from_id_salt("run-picker")
+                    .selected_text(format!("scan {current}"))
+                    .show_ui(ui, |ui| {
+                        let ids: Vec<(i64, String)> = self
+                            .runs
+                            .iter()
+                            .map(|r| (r.id, format!("scan {} — {}", r.id, fmt_ts(r.started_at))))
+                            .collect();
+                        for (id, label) in ids {
+                            if ui.selectable_label(current == id, label).clicked() {
+                                self.load_run(id);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Compare an earlier scan");
+            }
+        });
+        ui.add_space(5.0);
+    }
+
+    /// The navigation pane: one row per view, with a count where there is one.
+    /// Collapses to icons only, like Explorer's navigation pane.
+    fn ui_nav(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+
+        let toggle = if self.nav_collapsed {
+            "\u{25B8}"
+        } else {
+            "\u{2630}"
+        };
+        if ui
+            .selectable_label(false, egui::RichText::new(toggle).size(16.0))
+            .on_hover_text(if self.nav_collapsed {
+                "Show labels"
+            } else {
+                "Icons only"
+            })
+            .clicked()
+        {
+            self.nav_collapsed = !self.nav_collapsed;
+        }
+
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for tab in Tab::ALL {
+                let selected = self.tab == tab;
+                let count = self.nav_count(tab);
+
+                let response = if self.nav_collapsed {
+                    ui.selectable_label(selected, egui::RichText::new(tab.icon()).size(17.0))
+                        .on_hover_text(match count {
+                            Some(n) => format!("{} ({n})", tab.label()),
+                            None => tab.label().to_string(),
+                        })
+                } else {
+                    let text = match count {
+                        Some(n) => format!("{}   {}  ({n})", tab.icon(), tab.label()),
+                        None => format!("{}   {}", tab.icon(), tab.label()),
+                    };
+                    // Full-width rows, so the whole strip is the click target.
+                    ui.add_sized(
+                        [ui.available_width(), 27.0],
+                        egui::Button::selectable(selected, text),
+                    )
+                };
+
+                if response.clicked() {
+                    self.tab = tab;
+                }
+            }
+        });
+    }
+
+    /// The number shown beside a navigation row.
+    fn nav_count(&self, tab: Tab) -> Option<i64> {
+        let d = &self.data;
+        let n = match tab {
+            Tab::Overview => return None,
+            Tab::Findings => d.findings.len(),
+            Tab::Domains => d.domains.len(),
+            Tab::Cookies => d.cookies.len(),
+            Tab::Storage => d.storage.len(),
+            Tab::Extensions => d.extensions.len(),
+            Tab::Registry => d.registry.len(),
+            Tab::Profiles => d.profiles.len(),
+        };
+        if n == 0 {
+            None
+        } else {
+            Some(n as i64)
+        }
     }
 }
 
@@ -486,19 +668,7 @@ impl App {
     }
 
     fn ui_domains(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Filter:");
-            ui.text_edit_singleline(&mut self.filter);
-            ui.checkbox(&mut self.trackers_only, "trackers only");
-            ui.checkbox(&mut self.unvisited_only, "never visited only");
-            ui.label(
-                egui::RichText::new(format!("{} domains", self.data.domains.len()))
-                    .weak()
-                    .small(),
-            );
-        });
-        ui.add_space(4.0);
-
+        let total = self.data.domains.len();
         let needle = self.filter.to_lowercase();
         let rows: Vec<&views::DomainRow> = self
             .data
@@ -513,8 +683,30 @@ impl App {
             })
             .collect();
 
-        let mut want_urls: Option<String> = None;
         let keep_urls = self.data.url_count > 0;
+        ui.horizontal_wrapped(|ui| {
+            ui.toggle_value(&mut self.trackers_only, "Trackers only");
+            ui.toggle_value(&mut self.unvisited_only, "Never visited");
+            ui.label(
+                egui::RichText::new(if rows.len() == total {
+                    format!("{total} domains")
+                } else {
+                    format!("{} of {total} domains", rows.len())
+                })
+                .weak()
+                .small(),
+            );
+            if keep_urls {
+                ui.label(
+                    egui::RichText::new("· click a domain for its URLs")
+                        .weak()
+                        .small(),
+                );
+            }
+        });
+        ui.add_space(4.0);
+
+        let mut want_urls: Option<String> = None;
 
         TableBuilder::new(ui)
             .striped(true)
@@ -645,19 +837,7 @@ impl App {
     }
 
     fn ui_cookies(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Filter:");
-            ui.text_edit_singleline(&mut self.filter);
-            ui.label(
-                egui::RichText::new(
-                    "Names and flags only; cookie values are never read.",
-                )
-                .weak()
-                .small(),
-            );
-        });
-        ui.add_space(4.0);
-
+        let total = self.data.cookies.len();
         let needle = self.filter.to_lowercase();
         let rows: Vec<&views::CookieView> = self
             .data
@@ -669,6 +849,24 @@ impl App {
                     || c.name.to_lowercase().contains(&needle)
             })
             .collect();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(if rows.len() == total {
+                    format!("{total} cookies")
+                } else {
+                    format!("{} of {total} cookies", rows.len())
+                })
+                .weak()
+                .small(),
+            );
+            ui.label(
+                egui::RichText::new("· names and flags only; values are never read")
+                    .weak()
+                    .small(),
+            );
+        });
+        ui.add_space(4.0);
 
         TableBuilder::new(ui)
             .striped(true)
