@@ -156,8 +156,10 @@ pub struct Finding {
     pub subject: Option<String>,
     pub count: i64,
     /// What the reader can do about it, in their own browser or in Windows.
-    /// Looking Glass never performs any of it: this is text, not a button.
     pub action: String,
+    /// A fix the tool can carry out itself, as JSON, when there is one it can
+    /// do safely. `None` means the advice stands on its own.
+    pub fix: Option<String>,
 }
 
 /// How many items a local store holds. Counts only — the tool never reads the

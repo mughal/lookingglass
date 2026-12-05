@@ -372,7 +372,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; border-top: 1px
     }
 
     h.push_str(
-        "<footer>Read-only audit: no browser profile, cookie, password store or registry key was \
+        "<footer>This scan only read: no browser profile, cookie, password store or registry key was \
          modified, and nothing left this machine. Cookie and credential <em>values</em> were never \
          read. Run <code>lookingglass purge-urls</code> to drop the stored full URLs and keep only \
          domain-level aggregates.</footer>\n</div></body></html>",

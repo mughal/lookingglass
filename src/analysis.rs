@@ -259,6 +259,7 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                     truncate_list(&owners, 8)
                 ),
                 subject: None,
+                fix: None,
                 action: "Block third-party cookies (Chrome and Edge: Settings → Privacy and \
                          security; Firefox: Enhanced Tracking Protection → Strict), then clear \
                          site data rather than cookies alone — in Chrome, Delete browsing data \
@@ -279,6 +280,12 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                         if owner.is_empty() { String::new() } else { format!(", operated by {owner}") }
                     ),
                     subject: Some(host.clone()),
+                    fix: Some(
+                        crate::fix::Fix::SiteData {
+                            host: host.clone(),
+                        }
+                        .to_json(),
+                    ),
                     action: format!(
                         "To remove only this one and leave every other site signed in: Chrome \
                          → Settings → Privacy and security → Third-party cookies \
@@ -320,6 +327,7 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                     truncate_list(&names, 10)
                 ),
                 subject: None,
+                fix: Some(crate::fix::Fix::ThirdPartyCookies.to_json()),
                 action: "These are set by embedded content, so blocking third-party cookies is what \
                          stops them: Chrome and Edge → Settings → Privacy and security \
                          → Third-party cookies → Block; Firefox → Enhanced Tracking \
@@ -349,6 +357,7 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                      for recognising you on later visits."
                 ),
                 subject: None,
+                fix: None,
                 action: "Have the browser clear cookies when it closes, and add exceptions for the \
                          few sites you want to stay signed in to: Chrome → Settings → \
                          Privacy and security → Third-party cookies → “Delete cookies \
@@ -385,6 +394,7 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                     count - partitioned
                 ),
                 subject: None,
+                fix: None,
                 action: "Blocking third-party cookies stops the unpartitioned ones being sent \
                          across sites; the partitioned (CHIPS) ones are already confined to the \
                          site you were on, and need nothing."
@@ -456,6 +466,7 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                     truncate_list(profiles, 6)
                 ),
                 subject: Some(name.clone()),
+                fix: None,
                 action: "Narrow what it can reach, or remove it: Chrome and Edge → \
                          Extensions → Details → Site access → “On click” or a \
                          specific list of sites. An extension with access to every site can read \
@@ -496,6 +507,7 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                      pages too."
                 ),
                 subject: None,
+                fix: None,
                 action: "Read the list before acting — the category is a guess from the domain \
                          name. If these are visits you would rather not have tied to a profile of \
                          you, use a private window for them, and clear those sites’ data \
@@ -546,6 +558,13 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                 title: store_label(store_name, *total),
                 detail: format!("{note} Per profile: {}.", truncate_list(places, 8)),
                 subject: Some(store_name.clone()),
+                fix: match store_name.as_str() {
+                    "autofill_entries" => Some(crate::fix::Fix::Autofill.to_json()),
+                    "download_records" => Some(crate::fix::Fix::Downloads.to_json()),
+                    // Passwords, cards and addresses are never deleted from
+                    // here: a lost credential cannot be put back.
+                    _ => None,
+                },
                 action: store_action(store_name).into(),
                 count: *total,
             });
@@ -586,6 +605,7 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                          typed into the Windows shell. Clearing browser history leaves them in place."
                     .into(),
                 subject: None,
+                fix: Some(crate::fix::Fix::TypedUrls.to_json()),
                 action: "Clear them from Internet Explorer’s own history (run inetcpl.cpl \
                          → Delete → History), or delete the values under \
                          HKCU\\Software\\Microsoft\\Internet Explorer\\TypedURLs with regedit. \
@@ -602,6 +622,7 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                 title: format!("{name} = {value}"),
                 detail: format!("{meaning}. Key: {key_path}."),
                 subject: Some(name.clone()),
+                fix: registry_fix(key_path, name, value),
                 action: registry_action(key_path).into(),
                 count: 1,
             });
@@ -629,6 +650,7 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                          click back to a campaign and, often, to a profile of you."
                     ),
                     subject: None,
+                    fix: None,
                     action: "Firefox strips the common ones under Enhanced Tracking Protection \
                              → Strict; an extension such as ClearURLs does the same in \
                              Chrome. When you share a link, cut everything from the “?” \
@@ -663,6 +685,7 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
             title: format!("{domains} domains, {visits} visits, {trackers} tracking organisations"),
             detail: "Counted across every browser profile found for this user.".into(),
             subject: None,
+            fix: None,
             action: String::new(),
             count: domains,
         });
@@ -713,6 +736,27 @@ fn store_action(store: &str) -> &'static str {
              settings."
         }
     }
+}
+
+/// The fix for a Windows setting, when it is one the tool can set itself.
+///
+/// Only per-user values: the telemetry policies live under HKLM and belong to
+/// whoever administers the machine. The value to write comes from the same
+/// table the scanner judges against, so advice and action cannot drift apart.
+fn registry_fix(key_path: &str, name: &str, current: &str) -> Option<String> {
+    let (path, want) = crate::scan::registry::user_fix(key_path, name)?;
+    // Nothing to do if it already says what we would write.
+    if current.trim() == want.to_string() {
+        return None;
+    }
+    Some(
+        crate::fix::Fix::Registry {
+            path,
+            name: name.to_string(),
+            want,
+        }
+        .to_json(),
+    )
 }
 
 /// What to do about a Windows setting that leaves collection on. Matched on

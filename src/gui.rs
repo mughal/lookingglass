@@ -110,6 +110,16 @@ struct App {
     search_hits: Vec<views::UrlHit>,
     search_query: String,
     search_run: Option<i64>,
+    /// A fix waiting for the person to say yes, with what it would change.
+    pending: Option<Pending>,
+    /// Fixes already carried out, newest first.
+    applied: Vec<views::FixLogView>,
+}
+
+/// A fix the person has asked about but not yet confirmed.
+struct Pending {
+    fix: crate::fix::Fix,
+    preview: crate::fix::Preview,
 }
 
 impl Tab {
@@ -185,6 +195,8 @@ impl App {
             search_hits: Vec::new(),
             search_query: String::new(),
             search_run: None,
+            pending: None,
+            applied: Vec::new(),
         };
         match Store::open(&app.db_path) {
             Ok(store) => {
@@ -206,7 +218,54 @@ impl App {
     fn reload_runs(&mut self) {
         if let Some(store) = &self.store {
             self.runs = views::run_totals(&store.conn).unwrap_or_default();
+            self.applied = views::applied_fixes(&store.conn, 25).unwrap_or_default();
         }
+    }
+
+    /// Work out what a fix would change, and hold it until it is confirmed.
+    fn ask_to_fix(&mut self, fix: crate::fix::Fix) {
+        let (Some(store), Some(run_id)) = (&self.store, self.run_id) else {
+            return;
+        };
+        let preview = crate::fix::preview(&fix, store, run_id);
+        self.pending = Some(Pending { fix, preview });
+    }
+
+    /// Carry out the fix that was confirmed, and record it.
+    fn run_fix(&mut self, fix: crate::fix::Fix) {
+        let Some(store) = &mut self.store else { return };
+        let run_id = self.run_id.unwrap_or_default();
+        match crate::fix::apply(&fix, store, run_id) {
+            Ok(outcome) => {
+                let _ = store.log_fix(Some(run_id), fix.kind(), fix.subject(), &outcome);
+                self.status = format!(
+                    "{} — scan again to see it in the figures.",
+                    outcome.summary
+                );
+            }
+            Err(e) => self.status = format!("Not done: {e:#}"),
+        }
+        self.reload_runs();
+    }
+
+    fn undo_fix(&mut self, id: i64) {
+        let Some(store) = &mut self.store else { return };
+        let record = match views::applied_fix(&store.conn, id) {
+            Ok(Some(r)) => r,
+            _ => return,
+        };
+        if record.undo.is_empty() {
+            self.status = "That one left no way back.".into();
+            return;
+        }
+        match crate::fix::undo(&record.undo) {
+            Ok(msg) => {
+                let _ = store.mark_undone(id);
+                self.status = format!("Undone: {msg}");
+            }
+            Err(e) => self.status = format!("Could not undo it: {e:#}"),
+        }
+        self.reload_runs();
     }
 
     fn load_run(&mut self, run_id: i64) {
@@ -370,6 +429,8 @@ impl eframe::App for App {
             ui.add_space(4.0);
         });
 
+        self.ui_fix_dialog(ui.ctx());
+
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Overview => self.ui_overview(ui),
             Tab::Findings => self.ui_findings(ui),
@@ -386,6 +447,78 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Ask before changing anything: what will change, what will not, and
+    /// anything standing in the way.
+    fn ui_fix_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.pending else { return };
+        let fix = pending.fix.clone();
+        let p = pending.preview.clone();
+        let mut close = false;
+        let mut go = false;
+
+        egui::Window::new("Make this change")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(560.0);
+                ui.label(egui::RichText::new(&p.title).strong().size(15.0));
+                ui.add_space(8.0);
+
+                for line in &p.lines {
+                    ui.label(line);
+                }
+                if !p.kept.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Left alone").weak().small());
+                    for line in &p.kept {
+                        ui.label(egui::RichText::new(line).weak().small());
+                    }
+                }
+                if !p.blocked.is_empty() {
+                    ui.add_space(8.0);
+                    for line in &p.blocked {
+                        ui.label(
+                            egui::RichText::new(line).color(severity_color(ui, "high")),
+                        );
+                    }
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let ready = p.blocked.is_empty();
+                    if ui
+                        .add_enabled(ready, egui::Button::new("Make the change"))
+                        .clicked()
+                    {
+                        go = true;
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                    if ready {
+                        ui.label(
+                            egui::RichText::new(if p.undoable {
+                                "This can be undone from the Overview."
+                            } else {
+                                "This cannot be undone."
+                            })
+                            .weak()
+                            .small(),
+                        );
+                    }
+                });
+            });
+
+        if close {
+            self.pending = None;
+        }
+        if go {
+            self.run_fix(fix);
+        }
+    }
+
     /// Keep the window's size and position on disk so the next run opens where
     /// this one was left. Writes are throttled, so dragging does not hit the
     /// disk every frame.
@@ -753,13 +886,17 @@ impl App {
         let high = d.findings.iter().filter(|f| f.severity == "high").count();
         let medium = d.findings.iter().filter(|f| f.severity == "medium").count();
 
+        let mut wanted: Option<crate::fix::Fix> = None;
+        let mut undo: Option<i64> = None;
+
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(4.0);
             if self.run_id.is_none() {
                 ui.label(
                     "Nothing scanned yet. “Scan now” reads the browser profiles under your user \
-                     folder and a few registry values. It is read-only: nothing is cleared, \
-                     changed, or sent anywhere.",
+                     folder and a few registry values. Scanning only reads, and nothing is sent \
+                     anywhere. Changes happen only when you press a button that says what it \
+                     will change.",
                 );
                 return;
             }
@@ -832,9 +969,60 @@ impl App {
                         ui.vertical(|ui| {
                             ui.label(egui::RichText::new(&f.title).strong());
                             ui.label(&f.action);
+                            if let Some(fix) = crate::fix::Fix::parse(&f.fix) {
+                                ui.add_space(4.0);
+                                if ui
+                                    .button(fix.button_label())
+                                    .on_hover_text(
+                                        "Shows what would change and asks before doing it",
+                                    )
+                                    .clicked()
+                                {
+                                    wanted = Some(fix);
+                                }
+                            }
                         });
                     });
                     ui.add_space(8.0);
+                }
+            }
+
+            if !self.applied.is_empty() {
+                ui.add_space(18.0);
+                ui.heading("Changes made");
+                ui.label(
+                    egui::RichText::new(
+                        "What this tool changed, newest first. Whatever it removed was \
+                         copied to the backups folder beside the database first.",
+                    )
+                    .weak()
+                    .small(),
+                );
+                ui.add_space(4.0);
+                for f in &self.applied {
+                    ui.horizontal_top(|ui| {
+                        ui.label(
+                            egui::RichText::new(fmt_ts(f.applied_at))
+                                .weak()
+                                .small(),
+                        );
+                        ui.vertical(|ui| {
+                            ui.label(&f.summary);
+                            if !f.details.is_empty() {
+                                ui.label(egui::RichText::new(&f.details).weak().small());
+                            }
+                            if f.undone_at.is_some() {
+                                ui.label(
+                                    egui::RichText::new("Undone")
+                                        .color(severity_color(ui, "ok"))
+                                        .small(),
+                                );
+                            } else if !f.undo.is_empty() && ui.button("Undo").clicked() {
+                                undo = Some(f.id);
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
                 }
             }
 
@@ -875,6 +1063,13 @@ impl App {
                 });
             }
         });
+
+        if let Some(fix) = wanted {
+            self.ask_to_fix(fix);
+        }
+        if let Some(id) = undo {
+            self.undo_fix(id);
+        }
     }
 
     fn ui_findings(&mut self, ui: &mut egui::Ui) {
@@ -887,6 +1082,8 @@ impl App {
             // the text would run off the edge instead of wrapping. Measure
             // first, and hand the column what is left after the badge.
             let text_width = (ui.available_width() - 86.0).max(260.0);
+
+            let mut wanted: Option<crate::fix::Fix> = None;
 
             for f in &self.data.findings {
                 let color = severity_color(ui, &f.severity);
@@ -915,10 +1112,26 @@ impl App {
                                 ui.label(egui::RichText::new(&f.action).small());
                             });
                         }
+                        if let Some(fix) = crate::fix::Fix::parse(&f.fix) {
+                            ui.add_space(5.0);
+                            if ui
+                                .button(fix.button_label())
+                                .on_hover_text(
+                                    "Shows what would change and asks before doing it",
+                                )
+                                .clicked()
+                            {
+                                wanted = Some(fix);
+                            }
+                        }
                     });
                 });
                 ui.add_space(10.0);
                 ui.separator();
+            }
+
+            if let Some(fix) = wanted {
+                self.ask_to_fix(fix);
             }
         });
     }
@@ -1557,7 +1770,8 @@ impl App {
     fn ui_registry(&mut self, ui: &mut egui::Ui) {
         ui.label(
             egui::RichText::new(
-                "Read-only. “attention” means the value leaves some collection switched on.",
+                "Read while scanning. “attention” means the value leaves some collection \
+                 switched on; the ones under HKCU have a button on the Findings view.",
             )
             .weak()
             .small(),

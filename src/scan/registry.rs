@@ -1,9 +1,11 @@
-//! Privacy-relevant registry values, read only.
+//! Privacy-relevant registry values.
 //!
 //! Three kinds of thing are collected: Windows telemetry and personalization
 //! switches, browser privacy policies (Chrome, Edge, Firefox), and the handful
 //! of places where Windows itself keeps browsing-related data in the registry.
-//! Nothing is written; the tool has no code path that opens a key for writing.
+//! Scanning only reads. `user_fix` below hands the same table to the fix side,
+//! so what the tool would write is the value it judged against, never a second
+//! opinion kept somewhere else.
 
 use winreg::enums::*;
 use winreg::{RegKey, RegValue};
@@ -30,6 +32,72 @@ impl Hive {
             Hive::CurrentUser => "HKCU",
             Hive::LocalMachine => "HKLM",
         }
+    }
+}
+
+/// The value that quietens a per-user setting, if this is one the tool can
+/// set itself: `(key path, value to write)`.
+///
+/// Per-user only. The telemetry entries live under HKLM and are policies an
+/// administrator owns, so they stay advice.
+pub fn user_fix(key_path: &str, value_name: &str) -> Option<(String, u32)> {
+    // Reported paths carry their hive, as `HKCU\Software\...`; the table holds
+    // the path alone. Anything under HKLM is a policy and not ours to set.
+    if key_path.starts_with("HKLM\\") {
+        return None;
+    }
+    let path = key_path.strip_prefix("HKCU\\").unwrap_or(key_path);
+
+    CHECKS.iter().find_map(|c| {
+        let matches = matches!(c.hive, Hive::CurrentUser)
+            && c.path.eq_ignore_ascii_case(path)
+            && c.name.eq_ignore_ascii_case(value_name);
+        match (matches, c.expect) {
+            (true, Expect::QuietWhen(want)) => Some((c.path.to_string(), want)),
+            _ => None,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_user_setting_offers_the_value_the_scan_judged_against() {
+        // The path as the scan reports it, hive and all.
+        let found = user_fix(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo",
+            "Enabled",
+        );
+        assert_eq!(
+            found,
+            Some((
+                r"Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo".to_string(),
+                0
+            ))
+        );
+    }
+
+    #[test]
+    fn policies_and_unknown_values_are_not_ours_to_set() {
+        // Machine-wide telemetry policy: an administrator owns it.
+        assert_eq!(
+            user_fix(
+                r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+                "AllowTelemetry"
+            ),
+            None
+        );
+        // Which browser opens links is reported, not judged, so not fixable.
+        assert_eq!(
+            user_fix(
+                r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+                "ProgId"
+            ),
+            None
+        );
+        assert_eq!(user_fix(r"HKCU\Software\Nothing\Here", "Enabled"), None);
     }
 }
 

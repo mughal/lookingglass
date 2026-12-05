@@ -1,4 +1,4 @@
-//! Read-only collection from local browser profiles.
+//! Read-only collection from local browser profiles. Nothing in `scan` writes.
 //!
 //! Every scanner here opens files for reading only, and browser databases are
 //! read through a throwaway copy (see `util::Snapshot`) so a running browser is

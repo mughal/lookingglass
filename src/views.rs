@@ -7,7 +7,7 @@
 #![allow(dead_code)]
 
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 #[derive(Debug, Clone, Default)]
 pub struct RunInfo {
@@ -102,8 +102,24 @@ pub struct FindingView {
     pub detail: String,
     pub subject: String,
     pub count: i64,
-    /// What the reader can do about it. Advice only — nothing here acts.
+    /// What the reader can do about it.
     pub action: String,
+    /// The fix the tool can carry out, as JSON, when there is one.
+    pub fix: String,
+}
+
+/// One fix that was carried out.
+#[derive(Debug, Clone)]
+pub struct FixLogView {
+    pub id: i64,
+    pub applied_at: Option<i64>,
+    pub kind: String,
+    pub subject: String,
+    pub summary: String,
+    pub details: String,
+    /// Empty when this fix left no way back.
+    pub undo: String,
+    pub undone_at: Option<i64>,
 }
 
 /// One past scan with the headline numbers, for the history view.
@@ -464,7 +480,7 @@ pub fn registry(conn: &Connection, run_id: i64) -> Result<Vec<RegistryView>> {
 pub fn findings(conn: &Connection, run_id: i64) -> Result<Vec<FindingView>> {
     let mut stmt = conn.prepare(
         "SELECT severity, category, title, COALESCE(detail, ''), COALESCE(subject, ''), count,
-                COALESCE(action, '')
+                COALESCE(action, ''), COALESCE(fix, '')
          FROM findings WHERE run_id = ?1
          ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END,
                   count DESC",
@@ -479,6 +495,7 @@ pub fn findings(conn: &Connection, run_id: i64) -> Result<Vec<FindingView>> {
                 subject: r.get(4)?,
                 count: r.get(5)?,
                 action: r.get(6)?,
+                fix: r.get(7)?,
             })
         })?
         .filter_map(|r| r.ok())
@@ -641,6 +658,56 @@ pub fn urls_for_host(conn: &Connection, run_id: i64, host: &str) -> Result<Vec<U
         .filter_map(|r| r.ok())
         .collect();
     Ok(rows)
+}
+
+/// Fixes that were carried out, most recent first.
+pub fn applied_fixes(conn: &Connection, limit: usize) -> Result<Vec<FixLogView>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, applied_at, kind, COALESCE(subject, ''), summary, COALESCE(details, ''),
+                COALESCE(undo, ''), undone_at
+         FROM fix_log ORDER BY id DESC LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![limit as i64], |r| {
+            Ok(FixLogView {
+                id: r.get(0)?,
+                applied_at: r.get(1)?,
+                kind: r.get(2)?,
+                subject: r.get(3)?,
+                summary: r.get(4)?,
+                details: r.get(5)?,
+                undo: r.get(6)?,
+                undone_at: r.get(7)?,
+            })
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(rows)
+}
+
+/// One applied fix by id, for undoing it.
+pub fn applied_fix(conn: &Connection, id: i64) -> Result<Option<FixLogView>> {
+    let row = conn
+        .query_row(
+            "SELECT id, applied_at, kind, COALESCE(subject, ''), summary, COALESCE(details, ''),
+                    COALESCE(undo, ''), undone_at
+             FROM fix_log WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(FixLogView {
+                    id: r.get(0)?,
+                    applied_at: r.get(1)?,
+                    kind: r.get(2)?,
+                    subject: r.get(3)?,
+                    summary: r.get(4)?,
+                    details: r.get(5)?,
+                    undo: r.get(6)?,
+                    undone_at: r.get(7)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
 }
 
 /// Whether this run kept any full URLs at all.

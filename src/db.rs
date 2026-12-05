@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::model::*;
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS scan_runs (
@@ -153,8 +153,23 @@ CREATE TABLE IF NOT EXISTS findings (
     detail   TEXT,
     subject  TEXT,
     count    INTEGER NOT NULL DEFAULT 0,
-    -- What the reader can do about it. Advice only: the tool never acts.
-    action   TEXT
+    -- What the reader can do about it, and the fix the tool can carry out
+    -- itself when there is one, as JSON. A fix only ever runs when asked.
+    action   TEXT,
+    fix      TEXT
+);
+
+-- Every fix that was carried out, with the way back where there is one.
+CREATE TABLE IF NOT EXISTS fix_log (
+    id         INTEGER PRIMARY KEY,
+    applied_at INTEGER NOT NULL,
+    run_id     INTEGER,
+    kind       TEXT NOT NULL,
+    subject    TEXT,
+    summary    TEXT NOT NULL,
+    details    TEXT,
+    undo       TEXT,
+    undone_at  INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS scan_warnings (
@@ -168,6 +183,8 @@ CREATE TABLE IF NOT EXISTS scan_warnings (
 
 pub struct Store {
     pub conn: Connection,
+    /// Where this store lives. Backups taken by a fix sit beside it.
+    pub path: PathBuf,
     domain_cache: HashMap<String, i64>,
     profile_cache: HashMap<String, i64>,
 }
@@ -233,6 +250,9 @@ fn upgrade(conn: &Connection) -> Result<()> {
     if have < 3 {
         let _ = conn.execute_batch("INSERT INTO urls_fts(urls_fts) VALUES('rebuild')");
     }
+
+    // v4: findings can carry a fix the tool knows how to carry out.
+    let _ = conn.execute_batch("ALTER TABLE findings ADD COLUMN fix TEXT");
     Ok(())
 }
 
@@ -254,6 +274,7 @@ impl Store {
 
         Ok(Store {
             conn,
+            path: path.to_path_buf(),
             domain_cache: HashMap::new(),
             profile_cache: HashMap::new(),
         })
@@ -539,8 +560,8 @@ impl Store {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO findings (run_id, severity, category, title, detail, subject, count, action)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO findings (run_id, severity, category, title, detail, subject, count, action, fix)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             for f in findings {
                 stmt.execute(params![
@@ -551,7 +572,8 @@ impl Store {
                     f.detail,
                     f.subject,
                     f.count,
-                    f.action
+                    f.action,
+                    f.fix
                 ])?;
             }
         }
@@ -571,6 +593,38 @@ impl Store {
             }
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Record a fix that was carried out, and how to put it back.
+    pub fn log_fix(
+        &mut self,
+        run_id: Option<i64>,
+        kind: &str,
+        subject: Option<String>,
+        outcome: &crate::fix::Outcome,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO fix_log (applied_at, run_id, kind, subject, summary, details, undo)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                crate::util::now_ms(),
+                run_id,
+                kind,
+                subject,
+                outcome.summary,
+                outcome.details.join("\n"),
+                outcome.undo
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn mark_undone(&mut self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE fix_log SET undone_at = ?1 WHERE id = ?2",
+            params![crate::util::now_ms(), id],
+        )?;
         Ok(())
     }
 

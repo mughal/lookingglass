@@ -1,8 +1,11 @@
-//! Looking Glass — a local, read-only audit of what your browsers keep about you.
+//! Looking Glass — a local audit of what your browsers keep about you, and a
+//! way to act on it.
 //!
-//! Observability only: it reads browser profiles and a handful of registry
-//! values, stores what it finds in its own SQLite database, and reports. It
-//! never changes a browser setting, clears anything, or sends data anywhere.
+//! It reads browser profiles and a handful of registry values, stores what it
+//! finds in its own SQLite database, and reports. Nothing is ever sent
+//! anywhere. Scanning and reporting only read; the only code that writes is in
+//! `fix`, it runs one named change at a time, says what it will do first, and
+//! keeps a copy of whatever it removes.
 
 // Hide the console window when the GUI starts from Explorer, but keep it for
 // command-line use.
@@ -10,6 +13,7 @@
 
 mod analysis;
 mod db;
+mod fix;
 mod gui;
 mod model;
 mod profiles;
@@ -19,10 +23,10 @@ mod util;
 mod views;
 mod window_state;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 
-const HELP: &str = r#"Looking Glass — local browser privacy audit (read-only)
+const HELP: &str = r#"Looking Glass — local browser privacy audit
 
 USAGE
     lookingglass                      Open the desktop app
@@ -31,6 +35,10 @@ USAGE
     lookingglass profiles             List the browser profiles that would be read
     lookingglass search <words>       Search page titles and URLs from the last scan
     lookingglass purge-urls [opts]    Delete the full-URL detail table, keep aggregates
+    lookingglass fixes                List the fixes the last scan makes available
+    lookingglass fix <n> [--yes]      Show what fix <n> would change, then do it
+    lookingglass applied              List the changes this tool has made
+    lookingglass undo <id>            Put back what change <id> took away
     lookingglass where                Print the database path
 
 OPTIONS
@@ -43,8 +51,14 @@ OPTIONS
     --no-registry   Skip registry values
     --no-storage    Skip the site-storage inventory
     --quiet         Only print the summary line
+    --yes           Do not ask before making a change
 
-Nothing in this tool writes to a browser profile or to the registry.
+Scanning and reporting only read. A change happens only through `fix`, or the
+button beside a finding in the app, and each one says what it will do first.
+Whatever a fix removes is copied into the backups folder beside the database,
+so `undo` can put it back. Saved passwords, cards and addresses are never
+deleted, and extensions are never removed: Chromium signs its own settings.
+A browser's files are only written while that browser is closed.
 "#;
 
 struct Args {
@@ -60,6 +74,7 @@ struct Args {
     no_registry: bool,
     no_storage: bool,
     quiet: bool,
+    yes: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -83,6 +98,7 @@ fn parse_args() -> Result<Args> {
         no_registry: false,
         no_storage: false,
         quiet: false,
+        yes: false,
     };
 
     let mut i = 0;
@@ -113,6 +129,7 @@ fn parse_args() -> Result<Args> {
                 args.limit = v.parse()?;
             }
             "--quiet" => args.quiet = true,
+            "--yes" | "-y" => args.yes = true,
             "-h" | "--help" => args.command = "help".into(),
             other if other.starts_with('-') => bail!("unknown option {other}"),
             other => args.words.push(other.to_string()),
@@ -186,6 +203,10 @@ fn main() -> Result<()> {
         "scan" => cmd_scan(&args),
         "report" => cmd_report(&args),
         "search" => cmd_search(&args),
+        "fixes" => cmd_fixes(&args),
+        "fix" => cmd_fix(&args),
+        "applied" => cmd_applied(&args),
+        "undo" => cmd_undo(&args),
         "purge-urls" => {
             let mut store = db::Store::open(&args.db)?;
             let n = store.purge_urls(args.run)?;
@@ -284,6 +305,163 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         out.push(line);
     }
     out
+}
+
+/// The scan to act on: the one named with --run, else the most recent.
+fn chosen_run(store: &db::Store, args: &Args) -> Result<i64> {
+    match args.run {
+        Some(id) => Ok(id),
+        None => match store.latest_run()? {
+            Some(id) => Ok(id),
+            None => bail!("no completed scan in {} — run `lookingglass scan` first", args.db.display()),
+        },
+    }
+}
+
+/// Findings that carry a fix, in the order they are shown.
+fn available_fixes(store: &db::Store, run_id: i64) -> Vec<(views::FindingView, fix::Fix)> {
+    views::findings(&store.conn, run_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|f| {
+            let parsed = fix::Fix::parse(&f.fix)?;
+            Some((f, parsed))
+        })
+        .collect()
+}
+
+fn cmd_fixes(args: &Args) -> Result<()> {
+    let store = db::Store::open(&args.db)?;
+    let run_id = chosen_run(&store, args)?;
+    let list = available_fixes(&store, run_id);
+    if list.is_empty() {
+        println!("Scan {run_id} found nothing this tool can change itself.");
+        return Ok(());
+    }
+    println!("Fixes available from scan {run_id} — `lookingglass fix <n>` shows what each one does:\n");
+    for (i, (f, _)) in list.iter().enumerate() {
+        println!("{:>3}. [{}] {}", i + 1, f.severity, f.title);
+    }
+    println!(
+        "\nSaved passwords, cards and addresses are never deleted, and extensions are \
+         never removed, so those findings are advice only."
+    );
+    Ok(())
+}
+
+fn cmd_fix(args: &Args) -> Result<()> {
+    let Some(which) = args.words.first() else {
+        bail!("say which fix, e.g. `lookingglass fix 1` — `lookingglass fixes` lists them");
+    };
+    let which: usize = which
+        .parse()
+        .with_context(|| format!("{which} is not one of the numbers `lookingglass fixes` prints"))?;
+
+    let mut store = db::Store::open(&args.db)?;
+    let run_id = chosen_run(&store, args)?;
+    let list = available_fixes(&store, run_id);
+    let Some((finding, chosen)) = list.get(which.wrapping_sub(1)).cloned() else {
+        bail!("there is no fix {which} in scan {run_id}; `lookingglass fixes` lists them");
+    };
+
+    let p = fix::preview(&chosen, &store, run_id);
+    println!("{}\n", finding.title);
+    println!("{}", p.title);
+    for line in &p.lines {
+        println!("  {line}");
+    }
+    for line in &p.kept {
+        println!("  left alone: {line}");
+    }
+    if !p.blocked.is_empty() {
+        for line in &p.blocked {
+            println!("\nCannot do it: {line}");
+        }
+        return Ok(());
+    }
+    println!(
+        "\n{}",
+        if p.undoable {
+            "This can be undone with `lookingglass undo <id>`."
+        } else {
+            "This cannot be undone."
+        }
+    );
+
+    if !args.yes && !confirmed()? {
+        println!("Left as it was.");
+        return Ok(());
+    }
+
+    let outcome = fix::apply(&chosen, &mut store, run_id)?;
+    let id = store.log_fix(Some(run_id), chosen.kind(), chosen.subject(), &outcome)?;
+    println!("\n{}", outcome.summary);
+    for line in &outcome.details {
+        println!("  {line}");
+    }
+    if outcome.undo.is_some() {
+        println!("\nChange {id}. Put it back with `lookingglass undo {id}`.");
+    }
+    println!("Scan again to see it in the figures.");
+    Ok(())
+}
+
+/// Ask on the console. Anything but yes means no.
+fn confirmed() -> Result<bool> {
+    use std::io::Write as _;
+    print!("\nMake this change? [y/N] ");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+fn cmd_applied(args: &Args) -> Result<()> {
+    let store = db::Store::open(&args.db)?;
+    let rows = views::applied_fixes(&store.conn, 200)?;
+    if rows.is_empty() {
+        println!("This tool has not changed anything.");
+        return Ok(());
+    }
+    for r in &rows {
+        let state = match (r.undone_at.is_some(), r.undo.is_empty()) {
+            (true, _) => " (undone)",
+            (false, true) => " (no way back)",
+            (false, false) => "",
+        };
+        println!(
+            "{:>4}  {}  {}{state}",
+            r.id,
+            crate::util::fmt_ts(r.applied_at),
+            r.summary
+        );
+    }
+    Ok(())
+}
+
+fn cmd_undo(args: &Args) -> Result<()> {
+    let Some(id) = args.words.first() else {
+        bail!("say which change, e.g. `lookingglass undo 3` — `lookingglass applied` lists them");
+    };
+    let id: i64 = id.parse().with_context(|| format!("{id} is not a change number"))?;
+
+    let mut store = db::Store::open(&args.db)?;
+    let Some(record) = views::applied_fix(&store.conn, id)? else {
+        bail!("there is no change {id}");
+    };
+    if record.undone_at.is_some() {
+        println!("Change {id} was already undone.");
+        return Ok(());
+    }
+    if record.undo.is_empty() {
+        bail!("change {id} left no way back");
+    }
+
+    println!("{}", record.summary);
+    let message = fix::undo(&record.undo)?;
+    store.mark_undone(id)?;
+    println!("{message}");
+    Ok(())
 }
 
 fn cmd_search(args: &Args) -> Result<()> {
