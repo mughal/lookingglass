@@ -1,4 +1,4 @@
-//! PrivacyScope — a local, read-only audit of what your browsers keep about you.
+//! Looking Glass — a local, read-only audit of what your browsers keep about you.
 //!
 //! Observability only: it reads browser profiles and a handful of registry
 //! values, stores what it finds in its own SQLite database, and reports. It
@@ -21,18 +21,18 @@ mod views;
 use anyhow::{bail, Result};
 use std::path::PathBuf;
 
-const HELP: &str = r#"PrivacyScope — local browser privacy audit (read-only)
+const HELP: &str = r#"Looking Glass — local browser privacy audit (read-only)
 
 USAGE
-    privacyscope                      Open the desktop app
-    privacyscope scan [options]       Scan now, write the database, print a summary
-    privacyscope report [options]     Write an HTML report from the last scan
-    privacyscope profiles             List the browser profiles that would be read
-    privacyscope purge-urls [opts]    Delete the full-URL detail table, keep aggregates
-    privacyscope where                Print the database path
+    lookingglass                      Open the desktop app
+    lookingglass scan [options]       Scan now, write the database, print a summary
+    lookingglass report [options]     Write an HTML report from the last scan
+    lookingglass profiles             List the browser profiles that would be read
+    lookingglass purge-urls [opts]    Delete the full-URL detail table, keep aggregates
+    lookingglass where                Print the database path
 
 OPTIONS
-    --db <path>     Database to use (default: %LOCALAPPDATA%\PrivacyScope\audit.db)
+    --db <path>     Database to use (default: %LOCALAPPDATA%\LookingGlass\audit.db)
     --run <id>      Which scan to report on (default: the most recent)
     --html <path>   Write a standalone HTML report here
     --open          Open the HTML report when it is written
@@ -131,6 +131,19 @@ fn main() -> Result<()> {
         attach_parent_console();
     }
 
+    // Only touch the old location when the default store is the one in use.
+    if args.db == db::default_db_path() {
+        if let Some((from, to)) = db::migrate_legacy_store() {
+            if args.command != "gui" && !args.quiet {
+                println!(
+                    "Moved the store from {} to {}, keeping earlier scans.",
+                    from.display(),
+                    to.display()
+                );
+            }
+        }
+    }
+
     match args.command.as_str() {
         "gui" => gui::run(args.db),
         "help" => {
@@ -222,13 +235,13 @@ fn cmd_report(args: &Args) -> Result<()> {
         Some(id) => id,
         None => match store.latest_run()? {
             Some(id) => id,
-            None => bail!("no completed scan in {} — run `privacyscope scan` first", args.db.display()),
+            None => bail!("no completed scan in {} — run `lookingglass scan` first", args.db.display()),
         },
     };
     let out = args
         .html
         .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("privacyscope-run-{run_id}.html")));
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("lookingglass-run-{run_id}.html")));
 
     report::write_html(&store.conn, run_id, &out)?;
     println!("Report: {}", out.display());

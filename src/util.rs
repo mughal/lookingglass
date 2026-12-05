@@ -82,7 +82,7 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn take(src: &Path) -> Result<Snapshot> {
         let dir = tempfile::Builder::new()
-            .prefix("privacyscope-")
+            .prefix("lookingglass-")
             .tempdir()
             .context("creating a temporary directory for the database snapshot")?;
 

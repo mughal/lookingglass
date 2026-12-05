@@ -1,4 +1,4 @@
-# PrivacyScope
+# Looking Glass
 
 A local, read-only audit of what your browsers keep about you on this Windows
 machine. It reads your own browser profiles, builds a picture of who is tracking
@@ -70,7 +70,7 @@ that file can be deleted.
 ## Storage model
 
 One SQLite database, by default
-`%LOCALAPPDATA%\PrivacyScope\audit.db`. Every scan is a numbered run, so you can
+`%LOCALAPPDATA%\LookingGlass\audit.db`. Every scan is a numbered run, so you can
 compare over time.
 
 Reporting works at domain level. Full URLs live in one table of their own

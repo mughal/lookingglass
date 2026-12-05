@@ -18,12 +18,12 @@ pub fn run(db_path: PathBuf) -> anyhow::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1240.0, 820.0])
             .with_min_inner_size([900.0, 600.0])
-            .with_title("PrivacyScope — local browser privacy audit"),
+            .with_title("Looking Glass — local browser privacy audit"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "PrivacyScope",
+        "LookingGlass",
         options,
         Box::new(move |_cc| Ok(Box::new(App::new(db_path)))),
     )
@@ -216,7 +216,7 @@ impl App {
     fn export_html(&mut self) {
         let Some(run_id) = self.run_id else { return };
         let Some(store) = &self.store else { return };
-        let out = std::env::temp_dir().join(format!("privacyscope-run-{run_id}.html"));
+        let out = std::env::temp_dir().join(format!("lookingglass-run-{run_id}.html"));
         match crate::report::write_html(&store.conn, run_id, &out) {
             Ok(()) => {
                 self.status = format!("Report written to {}", out.display());
@@ -254,7 +254,7 @@ impl eframe::App for App {
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.heading("PrivacyScope");
+                ui.heading("Looking Glass");
                 ui.separator();
 
                 let scanning = self.worker.is_some();

@@ -44,7 +44,7 @@ pub fn render(conn: &Connection, run_id: i64) -> Result<String> {
         r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PrivacyScope report</title>
+<title>Looking Glass report</title>
 <style>
 :root {
   --bg: #ffffff; --fg: #17191c; --muted: #5c6570; --line: #e3e6ea; --card: #f7f8fa;
@@ -90,7 +90,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; border-top: 1px
 
     let _ = write!(
         h,
-        "<h1>PrivacyScope report</h1>\n<p class=\"sub\">Scan {} on {} &middot; {} &middot; \
+        "<h1>Looking Glass report</h1>\n<p class=\"sub\">Scan {} on {} &middot; {} &middot; \
          {} profile(s) &middot; {} source(s) unreadable &middot; tool {}</p>\n",
         info.id,
         esc(&info.machine),
@@ -342,7 +342,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; border-top: 1px
     h.push_str(
         "<footer>Read-only audit: no browser profile, cookie, password store or registry key was \
          modified, and nothing left this machine. Cookie and credential <em>values</em> were never \
-         read. Run <code>privacyscope purge-urls</code> to drop the stored full URLs and keep only \
+         read. Run <code>lookingglass purge-urls</code> to drop the stored full URLs and keep only \
          domain-level aggregates.</footer>\n</div></body></html>",
     );
 

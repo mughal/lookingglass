@@ -471,7 +471,7 @@ mod tests {
 /// Returns the temp dir guard and the path to the copy.
 fn copy_dir_to_temp(dir: &Path) -> Result<(tempfile::TempDir, PathBuf)> {
     let tmp = tempfile::Builder::new()
-        .prefix("privacyscope-ldb-")
+        .prefix("lookingglass-ldb-")
         .tempdir()?;
     let dst_root = tmp.path().join("leveldb");
     std::fs::create_dir_all(&dst_root)?;

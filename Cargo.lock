@@ -1959,6 +1959,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lookingglass"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "eframe",
+ "egui_extras",
+ "psl",
+ "rayon",
+ "rusqlite",
+ "rusty-leveldb",
+ "serde_json",
+ "tempfile",
+ "url",
+ "walkdir",
+ "winreg",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2811,25 +2830,6 @@ name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
-
-[[package]]
-name = "privacyscope"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "eframe",
- "egui_extras",
- "psl",
- "rayon",
- "rusqlite",
- "rusty-leveldb",
- "serde_json",
- "tempfile",
- "url",
- "walkdir",
- "winreg",
-]
 
 [[package]]
 name = "proc-macro-crate"

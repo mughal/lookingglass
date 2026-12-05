@@ -159,12 +159,47 @@ pub struct Store {
     profile_cache: HashMap<String, i64>,
 }
 
-/// `%LOCALAPPDATA%\PrivacyScope\audit.db`
+/// `%LOCALAPPDATA%\LookingGlass\audit.db`
 pub fn default_db_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("PrivacyScope").join("audit.db")
+    base.join("LookingGlass").join("audit.db")
+}
+
+/// The tool used to be called PrivacyScope and kept its store in
+/// `%LOCALAPPDATA%\PrivacyScope`. Move it under the new name on first run so
+/// earlier scans stay in the history instead of being orphaned.
+///
+/// Returns the old and new directory when something was moved.
+pub fn migrate_legacy_store() -> Option<(PathBuf, PathBuf)> {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    let old_dir = base.join("PrivacyScope");
+    let new_dir = base.join("LookingGlass");
+
+    if !old_dir.join("audit.db").is_file() || new_dir.join("audit.db").exists() {
+        return None;
+    }
+    std::fs::create_dir_all(&new_dir).ok()?;
+
+    // The write-ahead log and shared-memory sidecars belong with the database.
+    for name in ["audit.db", "audit.db-wal", "audit.db-shm"] {
+        let from = old_dir.join(name);
+        if !from.is_file() {
+            continue;
+        }
+        let to = new_dir.join(name);
+        if std::fs::rename(&from, &to).is_err() {
+            // Across volumes, or while another process holds it: copy instead.
+            if std::fs::copy(&from, &to).is_ok() {
+                let _ = std::fs::remove_file(&from);
+            }
+        }
+    }
+
+    // Only succeeds once nothing is left in it, which is what we want.
+    let _ = std::fs::remove_dir(&old_dir);
+    Some((old_dir, new_dir))
 }
 
 impl Store {
