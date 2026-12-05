@@ -92,6 +92,8 @@ struct App {
     unvisited_only: bool,
     /// Navigation pane shown as icons only, like a collapsed Explorer pane.
     nav_collapsed: bool,
+    /// Whether the folder of past scans is open in the navigation pane.
+    nav_scans_open: bool,
     geometry_path: PathBuf,
     /// Last geometry written out, so a drag does not hit the disk every frame.
     saved_geometry: Option<crate::window_state::Geometry>,
@@ -163,6 +165,7 @@ impl App {
             trackers_only: false,
             unvisited_only: false,
             nav_collapsed: false,
+            nav_scans_open: true,
             status: String::new(),
 
             log: Vec::new(),
@@ -526,8 +529,12 @@ impl App {
         ui.add_space(5.0);
     }
 
-    /// The navigation pane: one row per view, with a count where there is one.
-    /// Collapses to icons only, like Explorer's navigation pane.
+    /// The navigation pane: one row per view, and a folder of past scans.
+    ///
+    /// The rows are painted rather than built from a button, so the icons sit
+    /// in one column, the labels in another and the counts line up on the
+    /// right, the way Explorer's pane does. A button centres its content when
+    /// it is given more width than it needs, which left the icons scattered.
     fn ui_nav(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
 
@@ -550,71 +557,92 @@ impl App {
         ui.separator();
         ui.add_space(4.0);
 
+        let collapsed = self.nav_collapsed;
+
         egui::ScrollArea::vertical().show(ui, |ui| {
             for tab in Tab::ALL {
                 let selected = self.tab == tab;
                 let count = self.nav_count(tab);
-
-                let response = if self.nav_collapsed {
-                    ui.selectable_label(selected, egui::RichText::new(tab.icon()).size(17.0))
-                        .on_hover_text(match count {
-                            Some(n) => format!("{} ({n})", tab.label()),
-                            None => tab.label().to_string(),
-                        })
-                } else {
-                    let text = match count {
-                        Some(n) => format!("{}   {}  ({n})", tab.icon(), tab.label()),
-                        None => format!("{}   {}", tab.icon(), tab.label()),
-                    };
-                    // Full-width rows, so the whole strip is the click target.
-                    ui.add_sized(
-                        [ui.available_width(), 27.0],
-                        egui::Button::selectable(selected, text),
-                    )
+                let row = NavRow {
+                    icon: tab.icon(),
+                    label: tab.label(),
+                    count,
+                    selected,
+                    depth: 0,
+                    twisty: None,
+                    collapsed,
                 };
-
+                let mut response = nav_row(ui, &row);
+                if collapsed {
+                    response = response.on_hover_text(match count {
+                        Some(n) => format!("{} ({n})", tab.label()),
+                        None => tab.label().to_string(),
+                    });
+                }
                 if response.clicked() {
                     self.tab = tab;
                 }
             }
 
-            // Past scans, as their own group at the foot of the pane. The rows
-            // load a scan into every view; "Scans" opens the full list.
-            if !self.runs.is_empty() {
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(4.0);
-                if !self.nav_collapsed {
-                    ui.label(egui::RichText::new("  PREVIOUS SCANS").weak().small());
-                    ui.add_space(2.0);
-                }
+            if self.runs.is_empty() {
+                return;
+            }
 
+            // Past scans as a folder you can open, with one folder per scan.
+            // The open one is the scan every other view is showing.
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+
+            let folder = NavRow {
+                icon: if self.nav_scans_open {
+                    "\u{1F4C2}"
+                } else {
+                    "\u{1F4C1}"
+                },
+                label: "Previous scans",
+                count: Some(self.runs.len() as i64),
+                selected: false,
+                depth: 0,
+                twisty: Some(self.nav_scans_open),
+                collapsed,
+            };
+            if nav_row(ui, &folder)
+                .on_hover_text(if self.nav_scans_open {
+                    "Hide the earlier scans"
+                } else {
+                    "Show the earlier scans"
+                })
+                .clicked()
+            {
+                self.nav_scans_open = !self.nav_scans_open;
+            }
+
+            // A column of identical folder icons says nothing, so the scans
+            // themselves are listed only when the pane shows labels.
+            if self.nav_scans_open && !collapsed {
                 let current = self.run_id;
                 let mut want: Option<i64> = None;
-                for r in self.runs.iter().take(8) {
-                    let selected = current == Some(r.info.id);
-                    let response = if self.nav_collapsed {
-                        ui.add_sized(
-                            [ui.available_width(), 24.0],
-                            egui::Button::selectable(selected, format!("{}", r.info.id)),
-                        )
+
+                for r in self.runs.iter().take(12) {
+                    let open = current == Some(r.info.id);
+                    let label = if collapsed {
+                        format!("{}", r.info.id)
                     } else {
-                        ui.add_sized(
-                            [ui.available_width(), 24.0],
-                            egui::Button::selectable(
-                                selected,
-                                egui::RichText::new(format!(
-                                    "   {}   {}",
-                                    r.info.id,
-                                    fmt_ts_short(r.info.started_at)
-                                ))
-                                .small(),
-                            ),
-                        )
+                        format!("{}  {}", r.info.id, fmt_ts_short(r.info.started_at))
                     };
-                    if response
+                    let row = NavRow {
+                        icon: if open { "\u{1F4C2}" } else { "\u{1F4C1}" },
+                        label: &label,
+                        count: None,
+                        selected: open,
+                        depth: 1,
+                        twisty: None,
+                        collapsed,
+                    };
+                    if nav_row(ui, &row)
                         .on_hover_text(format!(
-                            "Scan {} \u{2014} {}\n{} domains, {} cookies, {} findings",
+                            "Open scan {} — {}\n{} domains, {} cookies, {} findings",
                             r.info.id,
                             fmt_ts(r.info.started_at),
                             r.domains,
@@ -626,30 +654,45 @@ impl App {
                         want = Some(r.info.id);
                     }
                 }
+
+                if self.runs.len() > 12 {
+                    let more = format!("and {} older", self.runs.len() - 12);
+                    let row = NavRow {
+                        icon: "\u{00B7}",
+                        label: &more,
+                        count: None,
+                        selected: false,
+                        depth: 1,
+                        twisty: None,
+                        collapsed,
+                    };
+                    if nav_row(ui, &row).clicked() {
+                        self.tab = Tab::History;
+                    }
+                }
+
                 if let Some(id) = want {
                     self.load_run(id);
                 }
+            }
 
-                let selected = self.tab == Tab::History;
-                let text = if self.nav_collapsed {
-                    Tab::History.icon().to_string()
-                } else {
-                    format!("{}   All scans  ({})", Tab::History.icon(), self.runs.len())
-                };
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 27.0],
-                        egui::Button::selectable(selected, text),
-                    )
-                    .on_hover_text("Every scan, and what changed between them")
-                    .clicked()
-                {
-                    self.tab = Tab::History;
-                }
+            let row = NavRow {
+                icon: Tab::History.icon(),
+                label: "All scans",
+                count: Some(self.runs.len() as i64),
+                selected: self.tab == Tab::History,
+                depth: 0,
+                twisty: None,
+                collapsed,
+            };
+            if nav_row(ui, &row)
+                .on_hover_text("Every scan, and what changed between them")
+                .clicked()
+            {
+                self.tab = Tab::History;
             }
         });
     }
-
     /// The number shown beside a navigation row.
     fn nav_count(&self, tab: Tab) -> Option<i64> {
         let d = &self.data;
@@ -1481,6 +1524,113 @@ fn stat_card(ui: &mut egui::Ui, value: &str, label: &str) {
                 );
             });
         });
+}
+
+/// One row of the navigation pane.
+struct NavRow<'a> {
+    icon: &'a str,
+    label: &'a str,
+    /// Shown right-aligned, as Explorer shows an item count.
+    count: Option<i64>,
+    selected: bool,
+    /// 0 for a top-level row, 1 for a child of a folder.
+    depth: usize,
+    /// `Some(open)` draws a twisty ahead of the icon, for a folder.
+    twisty: Option<bool>,
+    /// The pane is showing icons only.
+    collapsed: bool,
+}
+
+/// Draw a navigation row and report what the pointer did to it.
+///
+/// Painted by hand on purpose: a `Button` centres its content inside whatever
+/// width it is given, so full-width rows put every icon in a different place.
+/// Here the twisty, the icon, the label and the count each own a column.
+fn nav_row(ui: &mut egui::Ui, row: &NavRow<'_>) -> egui::Response {
+    const HEIGHT: f32 = 27.0;
+    const INDENT: f32 = 14.0;
+    const TWISTY_W: f32 = 13.0;
+    const ICON_W: f32 = 22.0;
+
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, HEIGHT), egui::Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+
+    let visuals = ui.visuals();
+    if row.selected {
+        ui.painter()
+            .rect_filled(rect.shrink2(egui::vec2(2.0, 1.0)), 4.0, visuals.selection.bg_fill);
+    } else if response.hovered() {
+        ui.painter().rect_filled(
+            rect.shrink2(egui::vec2(2.0, 1.0)),
+            4.0,
+            visuals.widgets.hovered.weak_bg_fill,
+        );
+    }
+
+    let text_color = if row.selected {
+        visuals.strong_text_color()
+    } else {
+        visuals.text_color()
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    let mid = rect.center().y;
+    let left = rect.left() + 6.0 + row.depth as f32 * INDENT;
+
+    if row.collapsed {
+        // Icons only: one centred column, nothing else fits.
+        painter.text(
+            egui::pos2(rect.center().x, mid),
+            egui::Align2::CENTER_CENTER,
+            row.icon,
+            egui::FontId::proportional(16.0),
+            text_color,
+        );
+        return response;
+    }
+
+    let mut x = left;
+    if let Some(open) = row.twisty {
+        painter.text(
+            egui::pos2(x, mid),
+            egui::Align2::LEFT_CENTER,
+            if open { "\u{25BE}" } else { "\u{25B8}" },
+            egui::FontId::proportional(11.0),
+            visuals.weak_text_color(),
+        );
+    }
+    x += TWISTY_W;
+
+    painter.text(
+        egui::pos2(x, mid),
+        egui::Align2::LEFT_CENTER,
+        row.icon,
+        egui::FontId::proportional(15.0),
+        text_color,
+    );
+    x += ICON_W;
+
+    painter.text(
+        egui::pos2(x, mid),
+        egui::Align2::LEFT_CENTER,
+        row.label,
+        egui::FontId::proportional(14.0),
+        text_color,
+    );
+
+    if let Some(n) = row.count {
+        painter.text(
+            egui::pos2(rect.right() - 9.0, mid),
+            egui::Align2::RIGHT_CENTER,
+            n.to_string(),
+            egui::FontId::proportional(12.0),
+            visuals.weak_text_color(),
+        );
+    }
+
+    response
 }
 
 /// A short timestamp for the narrow navigation pane: day, month, time.
