@@ -2,6 +2,8 @@
 name = "lookingglass"
 version = "0.1.0"
 edition = "2024"
+description = "A local audit of what your browsers keep about you, and a way to act on it"
+repository = "https://github.com/mughal/lookingglass"
 
 [dependencies]
 anyhow = "1.0.105"

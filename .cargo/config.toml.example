@@ -1,9 +1,20 @@
-# This machine's Visual Studio Build Tools 2019 install is not registered where
-# rustc and the `cc` crate look for a toolchain (vswhere reports no installation),
-# so the compiler and linker are pointed at it directly. Everything below is
-# machine-specific: if you install Build Tools with the "Desktop development with
-# C++" workload through the normal installer, rustc finds it on its own and this
-# whole file can be deleted.
+# You almost certainly do not need this file.
+#
+# Looking Glass compiles SQLite from source, so it needs a C toolchain. If you
+# installed Visual Studio Build Tools with the "Desktop development with C++"
+# workload in the normal way, rustc and the `cc` crate find it by themselves and
+# there is nothing to configure.
+#
+# This file is for the case where they cannot: an install that `vswhere` does
+# not report, which fails with `link.exe` not found or exit code 1 from the
+# linker. Copy it to `.cargo/config.toml`, then correct every path below for
+# your own machine — the MSVC version (14.29.30133 here) and the Windows SDK
+# version (10.0.19041.0 here) will both differ. `.cargo/config.toml` is
+# git-ignored, so your copy stays yours.
+#
+# Check what you have:
+#   ls "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Tools\MSVC"
+#   ls "C:\Program Files (x86)\Windows Kits\10\Lib"
 
 [target.x86_64-pc-windows-msvc]
 linker = 'C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Tools\MSVC\14.29.30133\bin\Hostx64\x64\link.exe'

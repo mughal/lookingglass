@@ -17,6 +17,74 @@ browser's files while that browser is running. See *Fixing what it finds*.
 never read: for password, card and autofill stores the tool counts rows and
 nothing else, and it never decrypts any of them.
 
+## Try it
+
+Windows 10 or 11, and nothing else installed — it finds your browsers itself and
+needs no administrator rights.
+
+**You need**
+
+- [Rust](https://rustup.rs) — edition 2024, so 1.85 or newer. Built and tested
+  on 1.100.
+- A C toolchain, because SQLite is compiled from source: Visual Studio **Build
+  Tools** with the *Desktop development with C++* workload. Nothing else is
+  needed; there is no Visual Studio project here.
+
+**Build and run**
+
+```powershell
+git clone https://github.com/mughal/lookingglass
+```
+
+```powershell
+cd lookingglass
+```
+
+```powershell
+cargo run --release
+```
+
+The window opens. Press the **▶** button: a full scan of every profile takes a
+few seconds, and nothing is written to a browser or the registry by it. The
+binary is `target\release\lookingglass.exe` — copy it anywhere and run it on
+its own.
+
+**The command line is the same program**
+
+```powershell
+cargo run --release -- scan --html report.html --open
+```
+
+| Command | What it does |
+| --- | --- |
+| `lookingglass` | Open the desktop app |
+| `lookingglass profiles` | List the browser profiles that would be read — try this first |
+| `lookingglass scan` | Scan, store the result, print a summary and what to do |
+| `lookingglass report --open` | Write a standalone HTML report from the last scan |
+| `lookingglass search <words>` | Search page titles and URLs the last scan kept |
+| `lookingglass fixes` | List the changes this tool can make for you |
+| `lookingglass fix <n>` | Show what fix `<n>` would change, then ask before doing it |
+| `lookingglass applied` / `undo <id>` | What has been changed, and how to put it back |
+| `lookingglass purge-urls` | Delete the stored full URLs, keep every total |
+| `lookingglass where` | Print the database path |
+
+Options: `--db <path>`, `--run <id>`, `--html <path>`, `--open`, `--limit <n>`,
+`--no-urls`, `--no-registry`, `--no-storage`, `--quiet`, `--yes`.
+
+**If the build cannot find a linker**
+
+`link.exe not found`, or the linker exiting 1, means rustc cannot see your Build
+Tools — usually an install that `vswhere` does not report. Copy
+`.cargo/config.toml.example` to `.cargo/config.toml` and correct the paths in it
+for your machine. That file is git-ignored, so your copy stays local. Installing
+Build Tools through the normal installer avoids it entirely.
+
+**To remove it again**
+
+Delete `%LOCALAPPDATA%\LookingGlass` — the database, the window position and any
+backups a fix made live there and nowhere else. Nothing is installed, no service
+is registered, and no registry key is created except by a fix you confirmed.
+
 ## What it looks at
 
 | Source | What is collected |
@@ -32,72 +100,46 @@ Browsers found automatically: Chrome (all channels), Edge, Brave, Vivaldi,
 Chromium, Opera, Firefox, Firefox Developer Edition, Tor Browser — every profile
 of each.
 
-## Why site storage matters
+## What the app shows
 
-Most "clear my cookies" habits leave Local Storage, IndexedDB and service
-workers in place, and those hold identifiers just as well as a cookie does. The
-report calls out tracker-owned origins that keep state, and domains that hold
-data here even though you never visited them.
+A toolbar across the top — scan, export, purge, what to collect, and one search
+box — with an Explorer-style pane down the left:
 
-## Speed
+| View | |
+| --- | --- |
+| **Overview** | The figures at a glance, then **What to do**: the five distinct steps behind the findings that matter, each with its button where there is one, and the changes already made |
+| **Findings** | Everything found, worst first, each with what it means and what to do about it |
+| **Domains** | Every domain, with its operator, visits, cookies and storage — filter to trackers, or to ones you never visited |
+| **Search** | Full-text search over the page titles and URLs the scan kept |
+| **Cookies**, **Site storage**, **Extensions**, **Registry**, **Profiles** | The raw evidence behind the findings |
+| **Previous scans** | A folder per scan; open one to load it everywhere, or **All scans** to see what changed between them |
 
-Measured on the machine it was written on: 17 profiles across Chrome, Edge,
-Brave, Opera and Firefox — 5,552 history rows, 7,051 cookies, 935 storage
-origins, 66 extensions — **2.8 seconds** for a full scan, release build.
-Profiles are read in parallel.
+The window remembers where you left it, and will not reopen off-screen if the
+monitor it was on is gone.
 
-## Running it
+## Findings
 
-```powershell
-cargo run --release
-```
+Heuristics over local evidence, most serious first:
 
-That opens the desktop window. Press **Scan now**.
+- tracker domains holding persistent site storage
+- domains with cookies here that you never visited
+- cookies that last over a year, and cross-site (`SameSite=None`) cookies
+- extensions whose declared permissions give them broad reach
+- history in sensitive categories (guessed from domain names — verify before acting)
+- password, card and autofill stores, by item count
+- Windows and browser policy switches that leave collection on
+- typed URLs kept in the registry, which clearing browser history does not remove
+- tracking parameters (`gclid`, `fbclid`, `utm_*`) in visited URLs
 
-Command line:
+Every finding carries a **What to do** line: where the setting lives in Chrome,
+Firefox or Windows Settings, and what changing it actually does. The app, the
+HTML report and `lookingglass scan` each lead with the five or six distinct
+steps behind the findings that matter, one step per piece of advice. Where the
+tool can carry a step out itself, the same finding has a button — see *Fixing
+what it finds* below.
 
-```powershell
-cargo run --release -- scan --html report.html --open
-cargo run --release -- profiles       # list what would be read
-cargo run --release -- report --open  # HTML from the last scan
-cargo run --release -- purge-urls     # drop stored full URLs, keep aggregates
-cargo run --release -- where          # database path
-```
-
-Options: `--db <path>`, `--run <id>`, `--no-urls`, `--no-registry`,
-`--no-storage`, `--quiet`.
-
-### Build toolchain note
-
-`.cargo/config.toml` points the linker and `cc` at the Visual Studio Build Tools
-2019 install on this machine, because that install is not registered where rustc
-normally looks for it. If you install Build Tools with the "Desktop development
-with C++" workload through the normal installer, rustc finds it by itself and
-that file can be deleted.
-
-## Storage model
-
-One SQLite database, by default
-`%LOCALAPPDATA%\LookingGlass\audit.db`. Every scan is a numbered run, so you can
-compare over time.
-
-Reporting works at domain level. Full URLs live in one table of their own
-(`urls`), which `purge-urls` empties without touching any aggregate or finding —
-the audit database never has to stay as sensitive as the history it read.
-
-Run `--no-urls` to never store full URLs in the first place.
-
-## How browser files are read safely
-
-Browsers hold their SQLite files open. Each database is copied — with its `-wal`
-and `-shm` sidecars — into a temporary directory, then opened **read-only**. The
-original is only ever read. The same applies to LevelDB stores, where the `LOCK`
-file is left behind so the running browser is undisturbed.
-
-You do not need to close your browsers to scan. If a file is mid-write and
-cannot be copied, that source is skipped and listed under "what could not be
-read". A fix is the other way round: it writes the profile's real files, so it
-checks first that no one else has them open and stops if the browser is up.
+The tracker list in `data/trackers.tsv` is editable: `host`, `owner`, `category`,
+tab-separated.
 
 ## Fixing what it finds
 
@@ -133,30 +175,6 @@ Three rules hold for all of them:
   workers and cached responses are left to the browser's own "Delete site
   data". Those findings keep their advice and have no button.
 
-## Findings
-
-Heuristics over local evidence, most serious first:
-
-- tracker domains holding persistent site storage
-- domains with cookies here that you never visited
-- cookies that last over a year, and cross-site (`SameSite=None`) cookies
-- extensions whose declared permissions give them broad reach
-- history in sensitive categories (guessed from domain names — verify before acting)
-- password, card and autofill stores, by item count
-- Windows and browser policy switches that leave collection on
-- typed URLs kept in the registry, which clearing browser history does not remove
-- tracking parameters (`gclid`, `fbclid`, `utm_*`) in visited URLs
-
-Every finding carries a **What to do** line: where the setting lives in Chrome,
-Firefox or Windows Settings, and what changing it actually does. The app, the
-HTML report and `lookingglass scan` each lead with the five or six distinct
-steps behind the findings that matter, one step per piece of advice. Where the
-tool can carry a step out itself, the same finding has a button — see *Fixing
-what it finds* above.
-
-The tracker list in `data/trackers.tsv` is editable: `host`, `owner`, `category`,
-tab-separated.
-
 ## Searching what was kept
 
 `lookingglass search insurance quote` looks through the page titles and URLs of
@@ -178,23 +196,78 @@ cookies, storage, extensions and findings, so you can see what blocking
 third-party cookies or removing an extension actually did. Clicking a scan loads
 it into every view.
 
+## Why site storage matters
+
+Most "clear my cookies" habits leave Local Storage, IndexedDB and service
+workers in place, and those hold identifiers just as well as a cookie does. The
+report calls out tracker-owned origins that keep state, and domains that hold
+data here even though you never visited them.
+
+## Speed
+
+Measured on the machine it was written on: 17 profiles across Chrome, Edge,
+Brave, Opera and Firefox — 5,552 history rows, 7,051 cookies, 935 storage
+origins, 66 extensions — **2.8 seconds** for a full scan, release build.
+Profiles are read in parallel.
+
+## Storage model
+
+One SQLite database, by default
+`%LOCALAPPDATA%\LookingGlass\audit.db`. Every scan is a numbered run, so you can
+compare over time.
+
+Reporting works at domain level. Full URLs live in one table of their own
+(`urls`), which `purge-urls` empties without touching any aggregate or finding —
+the audit database never has to stay as sensitive as the history it read.
+
+Run `--no-urls` to never store full URLs in the first place.
+
+Everything the tool owns sits in one folder:
+
+| Path | |
+| --- | --- |
+| `%LOCALAPPDATA%\LookingGlass\audit.db` | Every scan, and the log of changes made |
+| `%LOCALAPPDATA%\LookingGlass\window.json` | Where the window was last left |
+| `%LOCALAPPDATA%\LookingGlass\backups\` | What a fix removed, kept so it can be undone |
+| `%TEMP%\lookingglass-run-<n>.html` | Reports, when you do not name a path |
+
+## How browser files are read safely
+
+Browsers hold their SQLite files open. Each database is copied — with its `-wal`
+and `-shm` sidecars — into a temporary directory, then opened **read-only**. The
+original is only ever read. The same applies to LevelDB stores, where the `LOCK`
+file is left behind so the running browser is undisturbed.
+
+You do not need to close your browsers to scan. If a file is mid-write and
+cannot be copied, that source is skipped and listed under "what could not be
+read". A fix is the other way round: it writes the profile's real files, so it
+checks first that no one else has them open and stops if the browser is up.
+
 ## Layout
 
 ```
 src/
-  main.rs        CLI and entry point
-  gui.rs         egui desktop app
-  db.rs          schema, writers, purge
-  views.rs       read queries shared by GUI and HTML report, and the advice list
+  main.rs          CLI and entry point
+  gui.rs           egui desktop app
+  fix.rs           the only code that writes: previews, changes, backups, undo
+  db.rs            schema, migrations, writers, purge
+  views.rs         read queries shared by the app, the report and the CLI
+  analysis.rs      classification, findings, advice, extension scoring
+  report.rs        standalone HTML export
+  profiles.rs      browser and profile discovery
   window_state.rs  remembers the window, and refuses to restore it off-screen
-  report.rs      standalone HTML export
-  analysis.rs    classification, findings, extension scoring
-  profiles.rs    browser and profile discovery
-  scan/
-    history.rs cookies.rs storage.rs extensions.rs sensitive.rs registry.rs
+  scan/            history, cookies, storage, extensions, sensitive, registry
   model.rs util.rs
-data/trackers.tsv
+data/trackers.tsv  the tracker list, editable
 ```
+
+Everything that writes is in `fix.rs`; nothing under `scan/` has a write path.
+`cargo test` covers the parts worth being sure about: tracker and sensitive-site
+classification, extension scoring, LevelDB origin parsing, search queries built
+from typed text, and each way a fix changes something — cookies deleted by host
+with subdomains left alone, one origin's Local Storage keys going while another
+origin's stay, an IndexedDB directory moved to the backup and brought back, and
+a registry value written and put back.
 
 ## Limits worth knowing
 
@@ -204,3 +277,6 @@ data/trackers.tsv
   false positives.
 - The tracker list is a curated starting set, not an exhaustive blocklist.
 - Windows only, and it reads the profiles of the user running it.
+- A tool, not a product: no installer, no updater, no telemetry, no licence
+  chosen yet. Read `fix.rs` before letting it change anything on a machine you
+  care about — that is the whole point of it being this small.

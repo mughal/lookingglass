@@ -3,3 +3,6 @@
 *.db
 *.db-wal
 *.db-shm
+
+# Machine-specific build paths. Copy .cargo/config.toml.example if you need one.
+.cargo/config.toml
