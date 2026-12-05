@@ -81,6 +81,12 @@ code { font: 12.5px/1.4 "Cascadia Mono", Consolas, monospace; color: var(--muted
   padding: 12px 14px; margin: 8px 0; background: var(--card); }
 .finding .t { font-weight: 620; color: var(--fg); margin: 6px 0 2px; }
 .finding .d { color: var(--muted); font-size: 14px; }
+.finding .a { margin-top: 8px; font-size: 13.5px; color: var(--fg); border-top: 1px dashed var(--line);
+  padding-top: 8px; }
+.finding .a b { color: currentColor; font-weight: 650; }
+.todo { counter-reset: step; }
+.todo li { margin: 10px 0; }
+.todo li b { display: block; color: var(--fg); }
 .note { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; color: var(--muted);
   font-size: 13.5px; background: var(--card); }
 footer { margin-top: 48px; color: var(--muted); font-size: 13px; border-top: 1px solid var(--line); padding-top: 16px; }
@@ -122,6 +128,23 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; border-top: 1px
         extensions.len()
     );
 
+    // ---- what to do: the distinct advice behind the findings that matter,
+    // each step said once, in the order the findings are ranked.
+    {
+        let steps = views::top_actions(&findings, 6);
+        if !steps.is_empty() {
+            h.push_str("<h2>What to do</h2>\n");
+            h.push_str(
+                "<p class=\"sub\">Steps for you to take in your browser or in Windows. \
+                 Looking Glass changes nothing itself &mdash; it only reads.</p>\n<ol class=\"todo\">\n",
+            );
+            for f in steps {
+                let _ = write!(h, "<li><b>{}</b>{}</li>\n", esc(&f.title), esc(&f.action));
+            }
+            h.push_str("</ol>\n");
+        }
+    }
+
     // ---- findings
     h.push_str("<h2>Findings</h2>\n");
     if findings.is_empty() {
@@ -134,14 +157,23 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; border-top: 1px
             "low" => "low",
             _ => "info",
         };
+        let action = if f.action.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<div class=\"a\"><b>What to do:</b> {}</div>",
+                esc(&f.action)
+            )
+        };
         let _ = write!(
             h,
             "<div class=\"finding {class}\"><span class=\"badge\">{}</span> \
-             <span class=\"l\">{}</span><div class=\"t\">{}</div><div class=\"d\">{}</div></div>\n",
+             <span class=\"l\">{}</span><div class=\"t\">{}</div><div class=\"d\">{}</div>{}</div>\n",
             esc(&f.severity),
             esc(&f.category),
             esc(&f.title),
-            esc(&f.detail)
+            esc(&f.detail),
+            action
         );
     }
 

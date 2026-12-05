@@ -103,8 +103,23 @@ Heuristics over local evidence, most serious first:
 - typed URLs kept in the registry, which clearing browser history does not remove
 - tracking parameters (`gclid`, `fbclid`, `utm_*`) in visited URLs
 
+Every finding carries a **What to do** line: where the setting lives in Chrome,
+Firefox or Windows Settings, and what changing it actually does. The app, the
+HTML report and `lookingglass scan` each lead with the five or six distinct
+steps behind the findings that matter, one step per piece of advice. It is text
+only — Looking Glass never changes a setting, clears a store or writes to the
+registry.
+
 The tracker list in `data/trackers.tsv` is editable: `host`, `owner`, `category`,
 tab-separated.
+
+## Comparing scans
+
+Every scan is kept. The navigation pane lists the recent ones, and **All scans**
+shows the whole history with the change from the scan before it — domains,
+cookies, storage, extensions and findings, so you can see what blocking
+third-party cookies or removing an extension actually did. Clicking a scan loads
+it into every view.
 
 ## Layout
 
@@ -113,7 +128,8 @@ src/
   main.rs        CLI and entry point
   gui.rs         egui desktop app
   db.rs          schema, writers, purge
-  views.rs       read queries shared by GUI and HTML report
+  views.rs       read queries shared by GUI and HTML report, and the advice list
+  window_state.rs  remembers the window, and refuses to restore it off-screen
   report.rs      standalone HTML export
   analysis.rs    classification, findings, extension scoring
   profiles.rs    browser and profile discovery

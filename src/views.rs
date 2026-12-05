@@ -102,6 +102,22 @@ pub struct FindingView {
     pub detail: String,
     pub subject: String,
     pub count: i64,
+    /// What the reader can do about it. Advice only — nothing here acts.
+    pub action: String,
+}
+
+/// One past scan with the headline numbers, for the history view.
+#[derive(Debug, Clone, Default)]
+pub struct RunTotals {
+    pub info: RunInfo,
+    pub domains: i64,
+    pub visits: i64,
+    pub cookies: i64,
+    pub storage_bytes: i64,
+    pub extensions: i64,
+    pub findings: i64,
+    pub high: i64,
+    pub medium: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +152,45 @@ pub struct UrlRow {
     pub visits: i64,
     pub last_visit: Option<i64>,
     pub tracking_params: String,
+}
+
+/// The distinct advice behind the findings that matter, each step listed once.
+///
+/// Several findings end in the same step \u{2014} blocking third-party cookies answers
+/// three of them \u{2014} and the per-domain findings differ only by the domain named
+/// in them, so the subject is taken out before two actions are compared.
+/// General advice is listed ahead of advice about one domain or one store.
+pub fn top_actions(findings: &[FindingView], max: usize) -> Vec<&FindingView> {
+    let mut candidates: Vec<&FindingView> = findings
+        .iter()
+        .filter(|f| !f.action.is_empty() && matches!(f.severity.as_str(), "high" | "medium"))
+        .collect();
+    candidates.sort_by_key(|f| {
+        (
+            if f.severity == "high" { 0 } else { 1 },
+            !f.subject.is_empty(),
+            std::cmp::Reverse(f.count),
+        )
+    });
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<&FindingView> = Vec::new();
+    for f in candidates {
+        let key = if f.subject.is_empty() {
+            f.action.clone()
+        } else {
+            f.action.replace(&f.subject, "")
+        };
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(f);
+        if out.len() == max {
+            break;
+        }
+    }
+    out
 }
 
 pub fn run_info(conn: &Connection, run_id: i64) -> Result<RunInfo> {
@@ -336,7 +391,8 @@ pub fn registry(conn: &Connection, run_id: i64) -> Result<Vec<RegistryView>> {
 
 pub fn findings(conn: &Connection, run_id: i64) -> Result<Vec<FindingView>> {
     let mut stmt = conn.prepare(
-        "SELECT severity, category, title, COALESCE(detail, ''), COALESCE(subject, ''), count
+        "SELECT severity, category, title, COALESCE(detail, ''), COALESCE(subject, ''), count,
+                COALESCE(action, '')
          FROM findings WHERE run_id = ?1
          ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END,
                   count DESC",
@@ -350,9 +406,78 @@ pub fn findings(conn: &Connection, run_id: i64) -> Result<Vec<FindingView>> {
                 detail: r.get(3)?,
                 subject: r.get(4)?,
                 count: r.get(5)?,
+                action: r.get(6)?,
             })
         })?
         .filter_map(|r| r.ok())
+        .collect();
+    Ok(rows)
+}
+
+/// Every scan with its headline numbers, newest first.
+///
+/// The per-run counts are correlated subqueries, which SQLite answers from the
+/// `run_id` indexes; the distinct-domain count cannot be, because a domain may
+/// appear in any of three tables, so it is one grouped union query.
+pub fn run_totals(conn: &Connection) -> Result<Vec<RunTotals>> {
+    let mut domains: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT run_id, COUNT(*) FROM (
+                 SELECT DISTINCT run_id, domain_id FROM domain_activity
+                 UNION
+                 SELECT DISTINCT run_id, domain_id FROM cookies
+                 UNION
+                 SELECT DISTINCT run_id, domain_id FROM storage_origins
+             ) GROUP BY run_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows.flatten() {
+            domains.insert(row.0, row.1);
+        }
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT r.id, r.started_at, r.finished_at, r.tool_version, COALESCE(r.machine, ''),
+                r.profiles_scanned, r.warnings,
+                (SELECT COALESCE(SUM(visit_count), 0) FROM domain_activity a WHERE a.run_id = r.id),
+                (SELECT COUNT(*) FROM cookies c WHERE c.run_id = r.id),
+                (SELECT COALESCE(SUM(size_bytes), 0) FROM storage_origins s WHERE s.run_id = r.id),
+                (SELECT COUNT(*) FROM extensions e WHERE e.run_id = r.id),
+                (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id),
+                (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.severity = 'high'),
+                (SELECT COUNT(*) FROM findings f WHERE f.run_id = r.id AND f.severity = 'medium')
+         FROM scan_runs r
+         ORDER BY r.id DESC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let id: i64 = r.get(0)?;
+            Ok(RunTotals {
+                info: RunInfo {
+                    id,
+                    started_at: r.get(1)?,
+                    finished_at: r.get(2)?,
+                    tool_version: r.get(3)?,
+                    machine: r.get(4)?,
+                    profiles_scanned: r.get(5)?,
+                    warnings: r.get(6)?,
+                },
+                domains: 0,
+                visits: r.get(7)?,
+                cookies: r.get(8)?,
+                storage_bytes: r.get(9)?,
+                extensions: r.get(10)?,
+                findings: r.get(11)?,
+                high: r.get(12)?,
+                medium: r.get(13)?,
+            })
+        })?
+        .filter_map(|r| r.ok())
+        .map(|mut t| {
+            t.domains = domains.get(&t.info.id).copied().unwrap_or(0);
+            t
+        })
         .collect();
     Ok(rows)
 }

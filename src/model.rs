@@ -155,6 +155,9 @@ pub struct Finding {
     /// What the finding is about: a domain, an extension, a profile.
     pub subject: Option<String>,
     pub count: i64,
+    /// What the reader can do about it, in their own browser or in Windows.
+    /// Looking Glass never performs any of it: this is text, not a button.
+    pub action: String,
 }
 
 /// How many items a local store holds. Counts only — the tool never reads the

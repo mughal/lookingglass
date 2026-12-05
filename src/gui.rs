@@ -54,6 +54,8 @@ enum Tab {
     Extensions,
     Registry,
     Profiles,
+    /// Every scan taken so far, and what changed between them.
+    History,
 }
 
 enum Msg {
@@ -80,7 +82,8 @@ struct App {
     db_path: PathBuf,
     store: Option<Store>,
     run_id: Option<i64>,
-    runs: Vec<views::RunInfo>,
+    /// Every scan in the store, newest first, with its headline numbers.
+    runs: Vec<views::RunTotals>,
     tab: Tab,
     data: Data,
     opts: ScanOptions,
@@ -113,6 +116,7 @@ impl Tab {
             Tab::Extensions => "\u{1F527}", // wrench
             Tab::Registry => "\u{1F3F7}",   // label
             Tab::Profiles => "\u{1F464}",   // person
+            Tab::History => "\u{1F553}",    // clock
         }
     }
 
@@ -126,6 +130,7 @@ impl Tab {
             Tab::Extensions => "Extensions",
             Tab::Registry => "Registry",
             Tab::Profiles => "Profiles",
+            Tab::History => "Scans",
         }
     }
 
@@ -169,7 +174,7 @@ impl App {
             Ok(store) => {
                 app.store = Some(store);
                 app.reload_runs();
-                if let Some(id) = app.runs.first().map(|r| r.id) {
+                if let Some(id) = app.runs.first().map(|r| r.info.id) {
                     app.load_run(id);
                 } else {
                     app.status =
@@ -184,7 +189,7 @@ impl App {
 
     fn reload_runs(&mut self) {
         if let Some(store) = &self.store {
-            self.runs = views::all_runs(&store.conn).unwrap_or_default();
+            self.runs = views::run_totals(&store.conn).unwrap_or_default();
         }
     }
 
@@ -356,6 +361,7 @@ impl eframe::App for App {
             Tab::Extensions => self.ui_extensions(ui),
             Tab::Registry => self.ui_registry(ui),
             Tab::Profiles => self.ui_profiles(ui),
+            Tab::History => self.ui_history(ui),
         });
     }
 }
@@ -500,7 +506,12 @@ impl App {
                         let ids: Vec<(i64, String)> = self
                             .runs
                             .iter()
-                            .map(|r| (r.id, format!("scan {} — {}", r.id, fmt_ts(r.started_at))))
+                            .map(|r| {
+                                (
+                                    r.info.id,
+                                    format!("scan {} — {}", r.info.id, fmt_ts(r.info.started_at)),
+                                )
+                            })
                             .collect();
                         for (id, label) in ids {
                             if ui.selectable_label(current == id, label).clicked() {
@@ -566,6 +577,76 @@ impl App {
                     self.tab = tab;
                 }
             }
+
+            // Past scans, as their own group at the foot of the pane. The rows
+            // load a scan into every view; "Scans" opens the full list.
+            if !self.runs.is_empty() {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(4.0);
+                if !self.nav_collapsed {
+                    ui.label(egui::RichText::new("  PREVIOUS SCANS").weak().small());
+                    ui.add_space(2.0);
+                }
+
+                let current = self.run_id;
+                let mut want: Option<i64> = None;
+                for r in self.runs.iter().take(8) {
+                    let selected = current == Some(r.info.id);
+                    let response = if self.nav_collapsed {
+                        ui.add_sized(
+                            [ui.available_width(), 24.0],
+                            egui::Button::selectable(selected, format!("{}", r.info.id)),
+                        )
+                    } else {
+                        ui.add_sized(
+                            [ui.available_width(), 24.0],
+                            egui::Button::selectable(
+                                selected,
+                                egui::RichText::new(format!(
+                                    "   {}   {}",
+                                    r.info.id,
+                                    fmt_ts_short(r.info.started_at)
+                                ))
+                                .small(),
+                            ),
+                        )
+                    };
+                    if response
+                        .on_hover_text(format!(
+                            "Scan {} \u{2014} {}\n{} domains, {} cookies, {} findings",
+                            r.info.id,
+                            fmt_ts(r.info.started_at),
+                            r.domains,
+                            r.cookies,
+                            r.findings
+                        ))
+                        .clicked()
+                    {
+                        want = Some(r.info.id);
+                    }
+                }
+                if let Some(id) = want {
+                    self.load_run(id);
+                }
+
+                let selected = self.tab == Tab::History;
+                let text = if self.nav_collapsed {
+                    Tab::History.icon().to_string()
+                } else {
+                    format!("{}   All scans  ({})", Tab::History.icon(), self.runs.len())
+                };
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 27.0],
+                        egui::Button::selectable(selected, text),
+                    )
+                    .on_hover_text("Every scan, and what changed between them")
+                    .clicked()
+                {
+                    self.tab = Tab::History;
+                }
+            }
         });
     }
 
@@ -581,6 +662,7 @@ impl App {
             Tab::Extensions => d.extensions.len(),
             Tab::Registry => d.registry.len(),
             Tab::Profiles => d.profiles.len(),
+            Tab::History => self.runs.len(),
         };
         if n == 0 {
             None
@@ -654,6 +736,38 @@ impl App {
                     }
                 });
 
+            // The shortest answer to "so what should I do?": the actions behind
+            // the findings that matter most, each one said once.
+            let todo = views::top_actions(&d.findings, 5);
+            if !todo.is_empty() {
+                ui.add_space(20.0);
+                ui.heading("What to do");
+                ui.label(
+                    egui::RichText::new(
+                        "Steps for you to take in your browser or in Windows. Looking Glass \
+                         changes nothing itself \u{2014} it only reads.",
+                    )
+                    .weak()
+                    .small(),
+                );
+                ui.add_space(6.0);
+                for (i, f) in todo.iter().enumerate() {
+                    let color = severity_color(ui, &f.severity);
+                    ui.horizontal_top(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{}.", i + 1))
+                                .color(color)
+                                .strong(),
+                        );
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(&f.title).strong());
+                            ui.label(&f.action);
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+            }
+
             if !d.data_stores.is_empty() {
                 ui.add_space(18.0);
                 ui.heading("Sensitive data stored locally");
@@ -699,6 +813,11 @@ impl App {
                 ui.label("No findings for this scan.");
                 return;
             }
+            // Inside a horizontal layout a column has no width of its own, so
+            // the text would run off the edge instead of wrapping. Measure
+            // first, and hand the column what is left after the badge.
+            let text_width = (ui.available_width() - 86.0).max(260.0);
+
             for f in &self.data.findings {
                 let color = severity_color(ui, &f.severity);
                 ui.horizontal_top(|ui| {
@@ -709,15 +828,159 @@ impl App {
                             .small(),
                     );
                     ui.vertical(|ui| {
+                        ui.set_max_width(text_width);
                         ui.label(egui::RichText::new(&f.category).weak().small());
                         ui.label(egui::RichText::new(&f.title).strong());
                         ui.label(egui::RichText::new(&f.detail).weak());
+                        if !f.action.is_empty() {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.label(
+                                    egui::RichText::new("\u{1F4A1} What to do")
+                                        .color(color)
+                                        .strong()
+                                        .small(),
+                                );
+                                ui.label(egui::RichText::new(&f.action).small());
+                            });
+                        }
                     });
                 });
                 ui.add_space(10.0);
                 ui.separator();
             }
         });
+    }
+
+    /// Every scan, newest first, with the change from the scan before it.
+    /// Clicking a row loads that scan into every other view.
+    fn ui_history(&mut self, ui: &mut egui::Ui) {
+        if self.runs.is_empty() {
+            ui.label("No scans yet.");
+            return;
+        }
+
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "Click a scan to load it. The arrows compare each scan with the one before it, \
+                 so you can see what a change of settings did.",
+            )
+            .weak()
+            .small(),
+        );
+        ui.add_space(6.0);
+
+        let current = self.run_id;
+        let runs = self.runs.clone();
+        let mut want: Option<i64> = None;
+
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .column(Column::auto().at_least(56.0))
+            .column(Column::auto().at_least(140.0))
+            .column(Column::auto().at_least(64.0))
+            .column(Column::auto().at_least(104.0))
+            .column(Column::auto().at_least(104.0))
+            .column(Column::auto().at_least(128.0))
+            .column(Column::auto().at_least(84.0))
+            .column(Column::auto().at_least(152.0))
+            .column(Column::remainder())
+            .header(20.0, |mut h| {
+                for label in [
+                    "Scan",
+                    "When",
+                    "Profiles",
+                    "Domains",
+                    "Cookies",
+                    "Storage",
+                    "Extensions",
+                    "Findings",
+                    "Warnings",
+                ] {
+                    h.col(|ui| {
+                        ui.strong(label);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(22.0, runs.len(), |mut row| {
+                    let i = row.index();
+                    let r = &runs[i];
+                    // The store lists runs newest first, so the one to compare
+                    // against is the next row down.
+                    let prev = runs.get(i + 1);
+                    let selected = current == Some(r.info.id);
+
+                    row.col(|ui| {
+                        let label = if selected {
+                            egui::RichText::new(format!("{}", r.info.id)).strong()
+                        } else {
+                            egui::RichText::new(format!("{}", r.info.id))
+                        };
+                        if ui.add(egui::Button::selectable(selected, label)).clicked() {
+                            want = Some(r.info.id);
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(fmt_ts(r.info.started_at));
+                    });
+                    row.col(|ui| {
+                        ui.label(r.info.profiles_scanned.to_string());
+                    });
+                    row.col(|ui| {
+                        delta_cell(ui, r.domains, prev.map(|p| p.domains), false);
+                    });
+                    row.col(|ui| {
+                        delta_cell(ui, r.cookies, prev.map(|p| p.cookies), false);
+                    });
+                    row.col(|ui| {
+                        let now = fmt_bytes(r.storage_bytes.max(0) as u64);
+                        match prev {
+                            Some(p) if p.storage_bytes != r.storage_bytes => {
+                                let up = r.storage_bytes > p.storage_bytes;
+                                let diff = (r.storage_bytes - p.storage_bytes).unsigned_abs();
+                                ui.label(format!(
+                                    "{now}  {}{}",
+                                    if up { "\u{2191}" } else { "\u{2193}" },
+                                    fmt_bytes(diff)
+                                ));
+                            }
+                            _ => {
+                                ui.label(now);
+                            }
+                        }
+                    });
+                    row.col(|ui| {
+                        delta_cell(ui, r.extensions, prev.map(|p| p.extensions), false);
+                    });
+                    row.col(|ui| {
+                        let color = if r.high > 0 {
+                            severity_color(ui, "high")
+                        } else if r.medium > 0 {
+                            severity_color(ui, "medium")
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} ({} high, {} med)",
+                                r.findings, r.high, r.medium
+                            ))
+                            .color(color),
+                        );
+                    });
+                    row.col(|ui| {
+                        ui.label(r.info.warnings.to_string());
+                    });
+                });
+            });
+
+        if let Some(id) = want {
+            self.load_run(id);
+        }
     }
 
     fn ui_domains(&mut self, ui: &mut egui::Ui) {
@@ -1218,6 +1481,38 @@ fn stat_card(ui: &mut egui::Ui, value: &str, label: &str) {
                 );
             });
         });
+}
+
+/// A short timestamp for the narrow navigation pane: day, month, time.
+fn fmt_ts_short(ms: Option<i64>) -> String {
+    match ms.and_then(chrono::DateTime::from_timestamp_millis) {
+        None => "-".to_string(),
+        Some(dt) => chrono::DateTime::<chrono::Local>::from(dt)
+            .format("%d %b %H:%M")
+            .to_string(),
+    }
+}
+
+/// A count with its change since the previous scan. Growth is the thing worth
+/// noticing here, so an increase is coloured and a fall is left plain.
+fn delta_cell(ui: &mut egui::Ui, value: i64, previous: Option<i64>, less_is_worse: bool) {
+    let Some(prev) = previous else {
+        ui.label(value.to_string());
+        return;
+    };
+    let diff = value - prev;
+    if diff == 0 {
+        ui.label(format!("{value}   ="));
+        return;
+    }
+    let worse = if less_is_worse { diff < 0 } else { diff > 0 };
+    let arrow = if diff > 0 { "\u{2191}" } else { "\u{2193}" };
+    let text = egui::RichText::new(format!("{value}   {arrow}{}", diff.abs()));
+    ui.label(if worse {
+        text.color(severity_color(ui, "medium"))
+    } else {
+        text.color(severity_color(ui, "ok"))
+    });
 }
 
 fn pretty_class(c: &str) -> String {

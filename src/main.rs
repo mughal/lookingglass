@@ -219,6 +219,10 @@ fn cmd_scan(args: &Args) -> Result<()> {
     );
     println!("Database: {}", args.db.display());
 
+    if !args.quiet {
+        print_actions(&store.conn, summary.run_id);
+    }
+
     if let Some(html) = &args.html {
         report::write_html(&store.conn, summary.run_id, html)?;
         println!("Report: {}", html.display());
@@ -228,6 +232,44 @@ fn cmd_scan(args: &Args) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The distinct advice behind the findings that matter, each step once.
+/// Printed after a scan so the command line answers "so what do I do?" too.
+fn print_actions(conn: &rusqlite::Connection, run_id: i64) {
+    let Ok(findings) = views::findings(conn, run_id) else {
+        return;
+    };
+    let steps = views::top_actions(&findings, 6);
+    if steps.is_empty() {
+        return;
+    }
+    println!("\nWhat to do (nothing here was changed for you):");
+    for (i, f) in steps.iter().enumerate() {
+        println!("  {}. {}", i + 1, f.title);
+        for line in wrap(&f.action, 86) {
+            println!("     {line}");
+        }
+    }
+}
+
+/// Fold a paragraph to a width, so the advice stays readable in a console.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
 }
 
 fn cmd_report(args: &Args) -> Result<()> {

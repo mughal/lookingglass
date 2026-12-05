@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::model::*;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS scan_runs (
@@ -141,7 +141,9 @@ CREATE TABLE IF NOT EXISTS findings (
     title    TEXT NOT NULL,
     detail   TEXT,
     subject  TEXT,
-    count    INTEGER NOT NULL DEFAULT 0
+    count    INTEGER NOT NULL DEFAULT 0,
+    -- What the reader can do about it. Advice only: the tool never acts.
+    action   TEXT
 );
 
 CREATE TABLE IF NOT EXISTS scan_warnings (
@@ -202,6 +204,21 @@ pub fn migrate_legacy_store() -> Option<(PathBuf, PathBuf)> {
     Some((old_dir, new_dir))
 }
 
+/// Bring a database written by an older build up to the current schema.
+///
+/// `CREATE TABLE IF NOT EXISTS` leaves an existing table alone, so a column
+/// added later has to be added here too. Each step is written so that running
+/// it against a database that already has the column is harmless.
+fn upgrade(conn: &Connection) -> Result<()> {
+    let have: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if have >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    // v2: findings carry the suggested action alongside the description.
+    let _ = conn.execute_batch("ALTER TABLE findings ADD COLUMN action TEXT");
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         if let Some(parent) = path.parent() {
@@ -215,6 +232,7 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA).context("applying schema")?;
+        upgrade(&conn)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
 
         Ok(Store {
@@ -495,8 +513,8 @@ impl Store {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO findings (run_id, severity, category, title, detail, subject, count)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO findings (run_id, severity, category, title, detail, subject, count, action)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for f in findings {
                 stmt.execute(params![
@@ -506,7 +524,8 @@ impl Store {
                     f.title,
                     f.detail,
                     f.subject,
-                    f.count
+                    f.count,
+                    f.action
                 ])?;
             }
         }

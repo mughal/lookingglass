@@ -259,6 +259,12 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                     truncate_list(&owners, 8)
                 ),
                 subject: None,
+                action: "Block third-party cookies (Chrome and Edge: Settings → Privacy and \
+                         security; Firefox: Enhanced Tracking Protection → Strict), then clear \
+                         site data rather than cookies alone — in Chrome, Delete browsing data \
+                         → Advanced → “Cookies and other site data”. A content \
+                         blocker such as uBlock Origin stops most of it coming back."
+                    .into(),
                 count: rows.len() as i64,
             });
             for (host, owner, size, kinds) in rows.iter().take(10) {
@@ -273,6 +279,12 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                         if owner.is_empty() { String::new() } else { format!(", operated by {owner}") }
                     ),
                     subject: Some(host.clone()),
+                    action: format!(
+                        "To remove only this one and leave every other site signed in: Chrome \
+                         → Settings → Privacy and security → Third-party cookies \
+                         → See all site data and permissions, search {host}, delete. In \
+                         Firefox: Settings → Privacy & Security → Manage Data."
+                    ),
                     count: *size,
                 });
             }
@@ -308,6 +320,11 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                     truncate_list(&names, 10)
                 ),
                 subject: None,
+                action: "These are set by embedded content, so blocking third-party cookies is what \
+                         stops them: Chrome and Edge → Settings → Privacy and security \
+                         → Third-party cookies → Block; Firefox → Enhanced Tracking \
+                         Protection → Strict. Clear the existing ones afterwards."
+                    .into(),
                 count: rows.len() as i64,
             });
         }
@@ -332,6 +349,13 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                      for recognising you on later visits."
                 ),
                 subject: None,
+                action: "Have the browser clear cookies when it closes, and add exceptions for the \
+                         few sites you want to stay signed in to: Chrome → Settings → \
+                         Privacy and security → Third-party cookies → “Delete cookies \
+                         when you close all windows”; Firefox → Privacy & Security → \
+                         Cookies and Site Data → “Delete cookies and site data when Firefox \
+                         is closed”."
+                    .into(),
                 count,
             });
         }
@@ -361,6 +385,10 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                     count - partitioned
                 ),
                 subject: None,
+                action: "Blocking third-party cookies stops the unpartitioned ones being sent \
+                         across sites; the partitioned (CHIPS) ones are already confined to the \
+                         site you were on, and need nothing."
+                    .into(),
                 count,
             });
         }
@@ -410,16 +438,30 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
         exts.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
         for (ext_id, (name, risk, notes, profiles, any_enabled)) in exts.iter().take(15) {
             let state = if *any_enabled { "" } else { " (disabled everywhere)" };
+            // The headline is the single widest power it holds; the rest of
+            // the list belongs in the detail, or one extension fills the view.
+            let headline = notes
+                .split("; ")
+                .next()
+                .unwrap_or("holds sensitive permissions")
+                .to_string();
             out.push(Finding {
                 severity: if *risk >= 60 { Severity::High } else { Severity::Medium },
                 category: "Extension reach".into(),
-                title: format!("{name}{state}: {notes}"),
+                title: format!("{name}{state}: {headline}"),
                 detail: format!(
-                    "Reach score {risk}/100. Installed in {} profile(s): {}. Extension id {ext_id}.",
+                    "Reach score {risk}/100. It {notes}. Installed in {} profile(s): {}. \
+                     Extension id {ext_id}.",
                     profiles.len(),
                     truncate_list(profiles, 6)
                 ),
                 subject: Some(name.clone()),
+                action: "Narrow what it can reach, or remove it: Chrome and Edge → \
+                         Extensions → Details → Site access → “On click” or a \
+                         specific list of sites. An extension with access to every site can read \
+                         and change any page you open, banking and webmail included, and it keeps \
+                         that access through updates."
+                    .into(),
                 count: *risk,
             });
         }
@@ -454,6 +496,11 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                      pages too."
                 ),
                 subject: None,
+                action: "Read the list before acting — the category is a guess from the domain \
+                         name. If these are visits you would rather not have tied to a profile of \
+                         you, use a private window for them, and clear those sites’ data \
+                         individually rather than everything."
+                    .into(),
                 count: rows.iter().map(|r| r.1).sum(),
             });
         }
@@ -499,6 +546,7 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                 title: store_label(store_name, *total),
                 detail: format!("{note} Per profile: {}.", truncate_list(places, 8)),
                 subject: Some(store_name.clone()),
+                action: store_action(store_name).into(),
                 count: *total,
             });
         }
@@ -538,6 +586,11 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                          typed into the Windows shell. Clearing browser history leaves them in place."
                     .into(),
                 subject: None,
+                action: "Clear them from Internet Explorer’s own history (run inetcpl.cpl \
+                         → Delete → History), or delete the values under \
+                         HKCU\\Software\\Microsoft\\Internet Explorer\\TypedURLs with regedit. \
+                         Looking Glass only reads the registry; it never writes to it."
+                    .into(),
                 count: typed.len() as i64,
             });
         }
@@ -549,6 +602,7 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                 title: format!("{name} = {value}"),
                 detail: format!("{meaning}. Key: {key_path}."),
                 subject: Some(name.clone()),
+                action: registry_action(key_path).into(),
                 count: 1,
             });
         }
@@ -575,6 +629,11 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                          click back to a campaign and, often, to a profile of you."
                     ),
                     subject: None,
+                    action: "Firefox strips the common ones under Enhanced Tracking Protection \
+                             → Strict; an extension such as ClearURLs does the same in \
+                             Chrome. When you share a link, cut everything from the “?” \
+                             onwards unless the page needs it."
+                        .into(),
                     count,
                 });
             }
@@ -604,12 +663,94 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
             title: format!("{domains} domains, {visits} visits, {trackers} tracking organisations"),
             detail: "Counted across every browser profile found for this user.".into(),
             subject: None,
+            action: String::new(),
             count: domains,
         });
     }
 
     out.sort_by(|a, b| b.severity.cmp(&a.severity).then(b.count.cmp(&a.count)));
     Ok(out)
+}
+
+/// What to do about a store that holds sensitive data.
+///
+/// Advice only. Looking Glass never clears a store, changes a setting, or
+/// decrypts anything — every one of these is a place for the reader to go.
+fn store_action(store: &str) -> &'static str {
+    match store {
+        "saved_passwords" => {
+            "They are encrypted with your Windows account, which means any program running as you \
+             can read them without asking. Keep them in a password manager instead, turn off \
+             “Offer to save passwords”, and require Windows Hello before autofill: Chrome \
+             → Settings → Autofill and passwords → Google Password Manager → Settings."
+        }
+        "saved_cards" => {
+            "Remove the cards you do not use, and keep the device re-authentication prompt on: \
+             Chrome → Settings → Autofill and passwords → Payment methods. A card held \
+             in your Google account rather than on this device is not stored here."
+        }
+        "saved_addresses" => {
+            "Remove the entries you do not need at Chrome → Settings → Autofill and \
+             passwords → Addresses and more. These fill in silently on checkout pages."
+        }
+        "autofill_entries" => {
+            "These accumulate from every form you type into and are never pruned. Clear them with \
+             Delete browsing data → Advanced → “Autofill form data”, and turn off \
+             “Save and fill addresses” if you would rather they were not kept."
+        }
+        "download_records" => {
+            "This is the list of what you downloaded and where each file was saved, not the files \
+             themselves. Clear it from the browser’s Downloads page, or with Delete browsing \
+             data → “Download history”. The files stay where they are."
+        }
+        "sync_enabled" => {
+            "Check what leaves this machine at Chrome → Settings → You and Google → Sync \
+             and Google services → Manage what you sync, and set a sync passphrase so the \
+             provider cannot read it. Firefox: Settings → Sync."
+        }
+        _ => {
+            "Review what is kept here and clear what you do not need, from the browser’s own \
+             settings."
+        }
+    }
+}
+
+/// What to do about a Windows setting that leaves collection on. Matched on
+/// the registry path, because several of the checks share a value name.
+fn registry_action(key_path: &str) -> &'static str {
+    let k = key_path.to_ascii_lowercase();
+    if k.contains("advertisinginfo") {
+        "Settings → Privacy & security → General: turn off “Let apps show me \
+         personalised ads using my advertising ID”. It resets the ID as well."
+    } else if k.contains("inputpersonalization") || k.contains(r"input\tipc") {
+        "Settings → Privacy & security → Inking & typing personalisation: turn it off. \
+         That stops typing and inking samples being collected for the custom dictionary."
+    } else if k.contains(r"personalization\settings") {
+        "Settings → Privacy & security → Speech: turn off online speech recognition if \
+         you do not use voice typing."
+    } else if k.contains("contentdeliverymanager") {
+        "Settings → Privacy & security → General: turn off suggested content, and \
+         Settings → Personalisation → Start: turn off app suggestions."
+    } else if k.contains("siuf") {
+        "Settings → Privacy & security → Diagnostics & feedback → Feedback \
+         frequency: Never."
+    } else if k.contains(r"currentversion\search") {
+        "Settings → Privacy & security → Search permissions: turn off cloud content \
+         search, so Start-menu searches stay on this machine."
+    } else if k.contains("datacollection") {
+        "Settings → Privacy & security → Diagnostics & feedback: choose “Required \
+         diagnostic data” and turn off tailored experiences. On a managed machine this value \
+         is set by policy and your administrator owns it."
+    } else if k.contains(r"currentversion\privacy") {
+        "Settings → Privacy & security → Diagnostics & feedback: turn off “Tailored \
+         experiences”."
+    } else if k.contains("urlassociations") {
+        "Nothing to do — this is which browser opens your links, listed so the rest of the \
+         report can be read in context."
+    } else {
+        "Change it from the matching page in Windows Settings. Looking Glass only reads the \
+         registry; it never writes to it."
+    }
 }
 
 /// Readable heading for a data store and its item count.
