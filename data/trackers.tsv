@@ -1,0 +1,178 @@
+# Known third-party data collectors, matched on eTLD+1.
+# host	owner	category
+# Categories: advertising, analytics, social, fingerprinting, tag_manager, session_replay, adtech_exchange, cdn
+doubleclick.net	Google	advertising
+googlesyndication.com	Google	advertising
+googleadservices.com	Google	advertising
+googletagmanager.com	Google	tag_manager
+googletagservices.com	Google	tag_manager
+google-analytics.com	Google	analytics
+googleoptimize.com	Google	analytics
+2mdn.net	Google	advertising
+admob.com	Google	advertising
+adservice.google.com	Google	advertising
+app-measurement.com	Google	analytics
+crashlytics.com	Google	analytics
+firebaseio.com	Google	analytics
+facebook.net	Meta	social
+facebook.com	Meta	social
+fbcdn.net	Meta	social
+atdmt.com	Meta	advertising
+instagram.com	Meta	social
+scorecardresearch.com	Comscore	analytics
+comscore.com	Comscore	analytics
+adsrvr.org	The Trade Desk	adtech_exchange
+adnxs.com	Microsoft (Xandr)	adtech_exchange
+adnxs-simple.com	Microsoft (Xandr)	adtech_exchange
+bing.com	Microsoft	advertising
+clarity.ms	Microsoft	session_replay
+msn.com	Microsoft	advertising
+rubiconproject.com	Magnite	adtech_exchange
+magnite.com	Magnite	adtech_exchange
+pubmatic.com	PubMatic	adtech_exchange
+openx.net	OpenX	adtech_exchange
+casalemedia.com	Index Exchange	adtech_exchange
+indexww.com	Index Exchange	adtech_exchange
+criteo.com	Criteo	advertising
+criteo.net	Criteo	advertising
+taboola.com	Taboola	advertising
+outbrain.com	Outbrain	advertising
+sharethrough.com	Sharethrough	advertising
+smartadserver.com	Equativ	adtech_exchange
+teads.tv	Teads	advertising
+yieldmo.com	Yieldmo	advertising
+3lift.com	TripleLift	adtech_exchange
+bidswitch.net	BidSwitch	adtech_exchange
+rlcdn.com	LiveRamp	fingerprinting
+liveramp.com	LiveRamp	fingerprinting
+crwdcntrl.net	LiveRamp (Lotame)	fingerprinting
+lotame.com	Lotame	fingerprinting
+bluekai.com	Oracle	fingerprinting
+demdex.net	Adobe	fingerprinting
+omtrdc.net	Adobe	analytics
+adobedtm.com	Adobe	tag_manager
+2o7.net	Adobe	analytics
+everesttech.net	Adobe	advertising
+tiktok.com	ByteDance	social
+tiktokcdn.com	ByteDance	social
+ttwstatic.com	ByteDance	social
+snapchat.com	Snap	social
+sc-static.net	Snap	social
+pinterest.com	Pinterest	social
+pinimg.com	Pinterest	social
+licdn.com	LinkedIn	social
+linkedin.com	LinkedIn	social
+twitter.com	X	social
+x.com	X	social
+t.co	X	social
+ads-twitter.com	X	advertising
+reddit.com	Reddit	social
+redditstatic.com	Reddit	advertising
+quantserve.com	Quantcast	analytics
+quantcount.com	Quantcast	analytics
+hotjar.com	Hotjar	session_replay
+hotjar.io	Hotjar	session_replay
+mouseflow.com	Mouseflow	session_replay
+fullstory.com	FullStory	session_replay
+luckyorange.com	Lucky Orange	session_replay
+inspectlet.com	Inspectlet	session_replay
+smartlook.com	Smartlook	session_replay
+contentsquare.net	Contentsquare	session_replay
+mixpanel.com	Mixpanel	analytics
+amplitude.com	Amplitude	analytics
+segment.com	Twilio Segment	analytics
+segment.io	Twilio Segment	analytics
+heap.io	Heap	analytics
+heapanalytics.com	Heap	analytics
+matomo.cloud	Matomo	analytics
+plausible.io	Plausible	analytics
+statcounter.com	StatCounter	analytics
+chartbeat.com	Chartbeat	analytics
+parsely.com	Parse.ly	analytics
+newrelic.com	New Relic	analytics
+nr-data.net	New Relic	analytics
+sentry.io	Sentry	analytics
+bugsnag.com	Bugsnag	analytics
+datadoghq.com	Datadog	analytics
+optimizely.com	Optimizely	analytics
+vwo.com	VWO	analytics
+visualwebsiteoptimizer.com	VWO	analytics
+branch.io	Branch	fingerprinting
+appsflyer.com	AppsFlyer	fingerprinting
+adjust.com	Adjust	fingerprinting
+kochava.com	Kochava	fingerprinting
+singular.net	Singular	fingerprinting
+fingerprintjs.com	FingerprintJS	fingerprinting
+fpjs.io	FingerprintJS	fingerprinting
+perimeterx.net	HUMAN	fingerprinting
+px-cloud.net	HUMAN	fingerprinting
+hcaptcha.com	hCaptcha	fingerprinting
+recaptcha.net	Google	fingerprinting
+onetrust.com	OneTrust	tag_manager
+cookielaw.org	OneTrust	tag_manager
+trustarc.com	TrustArc	tag_manager
+cookiebot.com	Cookiebot	tag_manager
+usercentrics.eu	Usercentrics	tag_manager
+sourcepoint.com	Sourcepoint	tag_manager
+quantcast.mgr.consensu.org	Quantcast	tag_manager
+hubspot.com	HubSpot	analytics
+hs-scripts.com	HubSpot	analytics
+hsforms.com	HubSpot	analytics
+marketo.net	Adobe (Marketo)	analytics
+pardot.com	Salesforce	analytics
+salesforceliveagent.com	Salesforce	analytics
+intercom.io	Intercom	analytics
+drift.com	Drift	analytics
+zdassets.com	Zendesk	analytics
+klaviyo.com	Klaviyo	analytics
+mailchimp.com	Intuit (Mailchimp)	analytics
+list-manage.com	Intuit (Mailchimp)	analytics
+sendgrid.net	Twilio	analytics
+braze.com	Braze	analytics
+onesignal.com	OneSignal	analytics
+pushwoosh.com	Pushwoosh	analytics
+yandex.ru	Yandex	analytics
+mc.yandex.ru	Yandex	analytics
+yadro.ru	Yandex	analytics
+vk.com	VK	social
+mail.ru	VK	advertising
+baidu.com	Baidu	analytics
+hm.baidu.com	Baidu	analytics
+cnzz.com	Tencent	analytics
+umeng.com	Alibaba	analytics
+alicdn.com	Alibaba	cdn
+amazon-adsystem.com	Amazon	advertising
+media-amazon.com	Amazon	cdn
+assoc-amazon.com	Amazon	advertising
+spotxchange.com	Magnite	adtech_exchange
+springserve.com	Magnite	adtech_exchange
+innovid.com	Innovid	advertising
+flashtalking.com	Mediaocean	advertising
+sizmek.com	Amazon	advertising
+turn.com	Amobee	adtech_exchange
+mathtag.com	MediaMath	adtech_exchange
+agkn.com	Neustar	fingerprinting
+tapad.com	Tapad	fingerprinting
+exelator.com	Nielsen	fingerprinting
+imrworldwide.com	Nielsen	analytics
+nielsen.com	Nielsen	analytics
+moatads.com	Oracle (Moat)	advertising
+doubleverify.com	DoubleVerify	advertising
+adsafeprotected.com	IAS	advertising
+serving-sys.com	Amazon	advertising
+zemanta.com	Outbrain	advertising
+revcontent.com	RevContent	advertising
+mgid.com	MGID	advertising
+adroll.com	NextRoll	advertising
+rfihub.com	Rocket Fuel	adtech_exchange
+simpli.fi	Simpli.fi	advertising
+stackadapt.com	StackAdapt	advertising
+pubnation.com	PubNation	advertising
+id5-sync.com	ID5	fingerprinting
+uidapi.com	The Trade Desk	fingerprinting
+zeotap.com	Zeotap	fingerprinting
+permutive.com	Permutive	fingerprinting
+tealiumiq.com	Tealium	tag_manager
+ensighten.com	Cheq (Ensighten)	tag_manager
+cloudflareinsights.com	Cloudflare	analytics
+vercel-insights.com	Vercel	analytics

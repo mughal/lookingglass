@@ -1,0 +1,997 @@
+//! The desktop app: one window, a tab per view, and a scan button.
+//!
+//! Scanning runs on a worker thread with its own database connection, so the
+//! window stays responsive and progress appears as it happens.
+
+use eframe::egui;
+use egui_extras::{Column, TableBuilder};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
+
+use crate::db::Store;
+use crate::scan::{ScanOptions, ScanSummary};
+use crate::util::{fmt_bytes, fmt_ts};
+use crate::views;
+
+pub fn run(db_path: PathBuf) -> anyhow::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1240.0, 820.0])
+            .with_min_inner_size([900.0, 600.0])
+            .with_title("PrivacyScope — local browser privacy audit"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "PrivacyScope",
+        options,
+        Box::new(move |_cc| Ok(Box::new(App::new(db_path)))),
+    )
+    .map_err(|e| anyhow::anyhow!("starting the window: {e}"))
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Tab {
+    Overview,
+    Findings,
+    Domains,
+    Cookies,
+    Storage,
+    Extensions,
+    Registry,
+    Profiles,
+}
+
+enum Msg {
+    Progress(String),
+    Done(Result<ScanSummary, String>),
+}
+
+#[derive(Default)]
+struct Data {
+    info: views::RunInfo,
+    findings: Vec<views::FindingView>,
+    domains: Vec<views::DomainRow>,
+    cookies: Vec<views::CookieView>,
+    storage: Vec<views::StorageView>,
+    extensions: Vec<views::ExtensionView>,
+    registry: Vec<views::RegistryView>,
+    data_stores: Vec<views::DataStoreView>,
+    profiles: Vec<views::ProfileView>,
+    warnings: Vec<views::WarningView>,
+    url_count: i64,
+}
+
+struct App {
+    db_path: PathBuf,
+    store: Option<Store>,
+    run_id: Option<i64>,
+    runs: Vec<views::RunInfo>,
+    tab: Tab,
+    data: Data,
+    opts: ScanOptions,
+    filter: String,
+    trackers_only: bool,
+    unvisited_only: bool,
+    status: String,
+    log: Vec<String>,
+    worker: Option<Receiver<Msg>>,
+    detail_host: Option<String>,
+    detail_urls: Vec<views::UrlRow>,
+}
+
+impl App {
+    fn new(db_path: PathBuf) -> App {
+        let mut app = App {
+            db_path,
+            store: None,
+            run_id: None,
+            runs: Vec::new(),
+            tab: Tab::Overview,
+            data: Data::default(),
+            opts: ScanOptions::default(),
+            filter: String::new(),
+            trackers_only: false,
+            unvisited_only: false,
+            status: String::new(),
+            log: Vec::new(),
+            worker: None,
+            detail_host: None,
+            detail_urls: Vec::new(),
+        };
+        match Store::open(&app.db_path) {
+            Ok(store) => {
+                app.store = Some(store);
+                app.reload_runs();
+                if let Some(id) = app.runs.first().map(|r| r.id) {
+                    app.load_run(id);
+                } else {
+                    app.status =
+                        "No scan yet. Press “Scan now” to read this machine's browser profiles."
+                            .into();
+                }
+            }
+            Err(e) => app.status = format!("Could not open {}: {e:#}", app.db_path.display()),
+        }
+        app
+    }
+
+    fn reload_runs(&mut self) {
+        if let Some(store) = &self.store {
+            self.runs = views::all_runs(&store.conn).unwrap_or_default();
+        }
+    }
+
+    fn load_run(&mut self, run_id: i64) {
+        let Some(store) = &self.store else { return };
+        let conn = &store.conn;
+        let mut d = Data::default();
+        if let Ok(info) = views::run_info(conn, run_id) {
+            d.info = info;
+        }
+        d.findings = views::findings(conn, run_id).unwrap_or_default();
+        d.domains = views::domains(conn, run_id).unwrap_or_default();
+        d.cookies = views::cookies(conn, run_id).unwrap_or_default();
+        d.storage = views::storage(conn, run_id).unwrap_or_default();
+        d.extensions = views::extensions(conn, run_id).unwrap_or_default();
+        d.registry = views::registry(conn, run_id).unwrap_or_default();
+        d.data_stores = views::data_stores(conn, run_id).unwrap_or_default();
+        d.profiles = views::profiles(conn, run_id).unwrap_or_default();
+        d.warnings = views::warnings(conn, run_id).unwrap_or_default();
+        d.url_count = views::url_count(conn, run_id).unwrap_or(0);
+        self.data = d;
+        self.run_id = Some(run_id);
+        self.detail_host = None;
+        self.detail_urls.clear();
+    }
+
+    fn start_scan(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let db_path = self.db_path.clone();
+        let opts = self.opts.clone();
+        self.log.clear();
+        self.status = "Scanning…".into();
+
+        std::thread::spawn(move || {
+            let tx_progress = tx.clone();
+            let progress = move |msg: String| {
+                let _ = tx_progress.send(Msg::Progress(msg));
+            };
+            let result = Store::open(&db_path)
+                .and_then(|mut store| crate::scan::run(&mut store, &opts, &progress))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Done(result));
+        });
+
+        self.worker = Some(rx);
+    }
+
+    fn pump_worker(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.worker else { return };
+        let mut finished: Option<Result<ScanSummary, String>> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(Msg::Progress(m)) => {
+                    self.log.push(m);
+                    if self.log.len() > 400 {
+                        self.log.drain(..200);
+                    }
+                }
+                Ok(Msg::Done(r)) => {
+                    finished = Some(r);
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = Some(Err("the scan thread stopped unexpectedly".into()));
+                    break;
+                }
+            }
+        }
+
+        if let Some(result) = finished {
+            self.worker = None;
+            match result {
+                Ok(s) => {
+                    self.status = format!(
+                        "Scan {} finished in {} ms: {} profiles, {} cookies, {} storage origins, {} findings.",
+                        s.run_id, s.elapsed_ms, s.profiles, s.cookie_rows, s.storage_rows, s.findings
+                    );
+                    self.reload_runs();
+                    self.load_run(s.run_id);
+                }
+                Err(e) => self.status = format!("Scan failed: {e}"),
+            }
+        }
+
+        if self.worker.is_some() {
+            // Keep the progress list moving while the worker runs.
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+    }
+
+    fn export_html(&mut self) {
+        let Some(run_id) = self.run_id else { return };
+        let Some(store) = &self.store else { return };
+        let out = std::env::temp_dir().join(format!("privacyscope-run-{run_id}.html"));
+        match crate::report::write_html(&store.conn, run_id, &out) {
+            Ok(()) => {
+                self.status = format!("Report written to {}", out.display());
+                let _ = std::process::Command::new("explorer").arg(&out).spawn();
+            }
+            Err(e) => self.status = format!("Could not write the report: {e:#}"),
+        }
+    }
+
+    fn purge_urls(&mut self) {
+        let Some(store) = &mut self.store else { return };
+        match store.purge_urls(None) {
+            Ok(n) => {
+                self.status = format!("Deleted {n} stored URLs; domain totals kept.");
+                if let Some(id) = self.run_id {
+                    self.load_run(id);
+                }
+            }
+            Err(e) => self.status = format!("Could not purge URLs: {e:#}"),
+        }
+    }
+
+    fn show_urls_for(&mut self, host: &str) {
+        let Some(store) = &self.store else { return };
+        let Some(run_id) = self.run_id else { return };
+        self.detail_urls = views::urls_for_host(&store.conn, run_id, host).unwrap_or_default();
+        self.detail_host = Some(host.to_string());
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.pump_worker(ui.ctx());
+
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("PrivacyScope");
+                ui.separator();
+
+                let scanning = self.worker.is_some();
+                if ui
+                    .add_enabled(!scanning, egui::Button::new("Scan now"))
+                    .clicked()
+                {
+                    self.start_scan();
+                }
+                if scanning {
+                    ui.spinner();
+                }
+
+                ui.separator();
+                ui.checkbox(&mut self.opts.keep_urls, "keep full URLs")
+                    .on_hover_text(
+                        "Off: store only per-domain totals. On: keep a URL table you can drill \
+                         into and purge later.",
+                    );
+                ui.checkbox(&mut self.opts.include_storage, "site storage");
+                ui.checkbox(&mut self.opts.include_registry, "registry");
+
+                ui.separator();
+                let has_run = self.run_id.is_some();
+                if ui
+                    .add_enabled(has_run, egui::Button::new("Export HTML"))
+                    .clicked()
+                {
+                    self.export_html();
+                }
+                if ui
+                    .add_enabled(self.data.url_count > 0, egui::Button::new("Purge stored URLs"))
+                    .on_hover_text("Delete the full-URL table; keep domain totals and findings.")
+                    .clicked()
+                {
+                    self.purge_urls();
+                }
+
+                if self.runs.len() > 1 {
+                    ui.separator();
+                    let current = self.run_id.unwrap_or_default();
+                    egui::ComboBox::from_id_salt("run-picker")
+                        .selected_text(format!("scan {current}"))
+                        .show_ui(ui, |ui| {
+                            let ids: Vec<(i64, String)> = self
+                                .runs
+                                .iter()
+                                .map(|r| (r.id, format!("scan {} — {}", r.id, fmt_ts(r.started_at))))
+                                .collect();
+                            for (id, label) in ids {
+                                if ui.selectable_label(current == id, label).clicked() {
+                                    self.load_run(id);
+                                }
+                            }
+                        });
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for (tab, label) in [
+                    (Tab::Overview, "Overview"),
+                    (Tab::Findings, "Findings"),
+                    (Tab::Domains, "Domains"),
+                    (Tab::Cookies, "Cookies"),
+                    (Tab::Storage, "Site storage"),
+                    (Tab::Extensions, "Extensions"),
+                    (Tab::Registry, "Registry"),
+                    (Tab::Profiles, "Profiles"),
+                ] {
+                    if ui.selectable_label(self.tab == tab, label).clicked() {
+                        self.tab = tab;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        });
+
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(&self.status).weak());
+            });
+            if self.worker.is_some() {
+                if let Some(last) = self.log.last() {
+                    ui.label(egui::RichText::new(last).weak().small());
+                }
+            }
+            ui.add_space(4.0);
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| match self.tab {
+            Tab::Overview => self.ui_overview(ui),
+            Tab::Findings => self.ui_findings(ui),
+            Tab::Domains => self.ui_domains(ui),
+            Tab::Cookies => self.ui_cookies(ui),
+            Tab::Storage => self.ui_storage(ui),
+            Tab::Extensions => self.ui_extensions(ui),
+            Tab::Registry => self.ui_registry(ui),
+            Tab::Profiles => self.ui_profiles(ui),
+        });
+    }
+}
+
+impl App {
+    fn ui_overview(&mut self, ui: &mut egui::Ui) {
+        let d = &self.data;
+        let trackers = d.domains.iter().filter(|x| x.is_tracker()).count();
+        let unvisited = d.domains.iter().filter(|x| x.is_third_party_only()).count();
+        let storage_total: i64 = d.storage.iter().map(|s| s.size_bytes).sum();
+        let visits: i64 = d.domains.iter().map(|x| x.visits).sum();
+        let cross_site = d.cookies.iter().filter(|c| c.samesite == "None").count();
+        let high = d.findings.iter().filter(|f| f.severity == "high").count();
+        let medium = d.findings.iter().filter(|f| f.severity == "medium").count();
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space(4.0);
+            if self.run_id.is_none() {
+                ui.label(
+                    "Nothing scanned yet. “Scan now” reads the browser profiles under your user \
+                     folder and a few registry values. It is read-only: nothing is cleared, \
+                     changed, or sent anywhere.",
+                );
+                return;
+            }
+
+            ui.label(
+                egui::RichText::new(format!(
+                    "Scan {} · {} · {} profile(s)",
+                    d.info.id,
+                    fmt_ts(d.info.started_at),
+                    d.info.profiles_scanned
+                ))
+                .weak(),
+            );
+            ui.add_space(10.0);
+
+            let cards: Vec<(String, &str)> = vec![
+                (d.domains.len().to_string(), "domains seen"),
+                (trackers.to_string(), "tracker domains"),
+                (unvisited.to_string(), "domains never visited"),
+                (d.cookies.len().to_string(), "cookies"),
+                (cross_site.to_string(), "cross-site cookies"),
+                (fmt_bytes(storage_total.max(0) as u64), "site storage"),
+                (visits.to_string(), "page visits"),
+                (d.extensions.len().to_string(), "extensions"),
+                (format!("{high} / {medium}"), "high / medium findings"),
+            ];
+
+            egui::Grid::new("overview-cards")
+                .num_columns(3)
+                .spacing([18.0, 12.0])
+                .show(ui, |ui| {
+                    for (i, (n, label)) in cards.iter().enumerate() {
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(n).size(24.0).strong());
+                            ui.label(egui::RichText::new(*label).weak().small());
+                        });
+                        if (i + 1) % 3 == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+
+            if !d.data_stores.is_empty() {
+                ui.add_space(18.0);
+                ui.heading("Sensitive data stored locally");
+                ui.label(
+                    egui::RichText::new(
+                        "Counts only — no passwords, card numbers or form values were read, and \
+                         nothing was decrypted.",
+                    )
+                    .weak()
+                    .small(),
+                );
+                ui.add_space(4.0);
+                for s in &d.data_stores {
+                    ui.horizontal_top(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{}", s.item_count))
+                                .strong()
+                                .size(16.0),
+                        );
+                        ui.vertical(|ui| {
+                            ui.label(format!("{} — {}", s.store.replace('_', " "), s.profile));
+                            ui.label(egui::RichText::new(&s.note).weak().small());
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+
+            if !self.log.is_empty() {
+                ui.add_space(18.0);
+                ui.collapsing("Scan log", |ui| {
+                    for line in self.log.iter().rev().take(60) {
+                        ui.label(egui::RichText::new(line).weak().small());
+                    }
+                });
+            }
+        });
+    }
+
+    fn ui_findings(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if self.data.findings.is_empty() {
+                ui.label("No findings for this scan.");
+                return;
+            }
+            for f in &self.data.findings {
+                let color = severity_color(ui, &f.severity);
+                ui.horizontal_top(|ui| {
+                    ui.label(
+                        egui::RichText::new(f.severity.to_uppercase())
+                            .color(color)
+                            .strong()
+                            .small(),
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(&f.category).weak().small());
+                        ui.label(egui::RichText::new(&f.title).strong());
+                        ui.label(egui::RichText::new(&f.detail).weak());
+                    });
+                });
+                ui.add_space(10.0);
+                ui.separator();
+            }
+        });
+    }
+
+    fn ui_domains(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Filter:");
+            ui.text_edit_singleline(&mut self.filter);
+            ui.checkbox(&mut self.trackers_only, "trackers only");
+            ui.checkbox(&mut self.unvisited_only, "never visited only");
+            ui.label(
+                egui::RichText::new(format!("{} domains", self.data.domains.len()))
+                    .weak()
+                    .small(),
+            );
+        });
+        ui.add_space(4.0);
+
+        let needle = self.filter.to_lowercase();
+        let rows: Vec<&views::DomainRow> = self
+            .data
+            .domains
+            .iter()
+            .filter(|d| {
+                (needle.is_empty()
+                    || d.host.contains(&needle)
+                    || d.owner.to_lowercase().contains(&needle))
+                    && (!self.trackers_only || d.is_tracker())
+                    && (!self.unvisited_only || d.is_third_party_only())
+            })
+            .collect();
+
+        let mut want_urls: Option<String> = None;
+        let keep_urls = self.data.url_count > 0;
+
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .column(Column::auto().at_least(220.0))
+            .column(Column::auto().at_least(110.0))
+            .column(Column::auto().at_least(110.0))
+            .column(Column::auto().at_least(70.0))
+            .column(Column::auto().at_least(60.0))
+            .column(Column::auto().at_least(70.0))
+            .column(Column::auto().at_least(80.0))
+            .column(Column::remainder())
+            .header(20.0, |mut h| {
+                for label in [
+                    "Domain", "Type", "Operator", "Visits", "URLs", "Cookies", "Storage", "Last visit",
+                ] {
+                    h.col(|ui| {
+                        ui.strong(label);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(20.0, rows.len(), |mut row| {
+                    let d = rows[row.index()];
+                    row.col(|ui| {
+                        if keep_urls && d.urls > 0 {
+                            if ui.link(&d.host).clicked() {
+                                want_urls = Some(d.host.clone());
+                            }
+                        } else {
+                            ui.label(&d.host);
+                        }
+                    });
+                    row.col(|ui| {
+                        let text = pretty_class(&d.classification);
+                        if d.is_tracker() {
+                            ui.label(
+                                egui::RichText::new(text).color(severity_color(ui, "medium")),
+                            );
+                        } else {
+                            ui.label(text);
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(&d.owner);
+                    });
+                    row.col(|ui| {
+                        ui.label(d.visits.to_string());
+                    });
+                    row.col(|ui| {
+                        ui.label(d.urls.to_string());
+                    });
+                    row.col(|ui| {
+                        ui.label(d.cookies.to_string());
+                    });
+                    row.col(|ui| {
+                        ui.label(if d.storage_bytes > 0 {
+                            fmt_bytes(d.storage_bytes as u64)
+                        } else {
+                            "—".into()
+                        });
+                    });
+                    row.col(|ui| {
+                        ui.label(fmt_ts(d.last_visit));
+                    });
+                });
+            });
+
+        if let Some(host) = want_urls {
+            self.show_urls_for(&host);
+        }
+
+        // Drill-down panel for one domain's URLs.
+        let mut close = false;
+        if let Some(host) = self.detail_host.clone() {
+            egui::Window::new(format!("URLs on {host}"))
+                .default_size([820.0, 420.0])
+                .collapsible(false)
+                .show(ui.ctx(), |ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("{} URL(s) stored", self.detail_urls.len()))
+                            .weak()
+                            .small(),
+                    );
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for u in &self.detail_urls {
+                            ui.horizontal_top(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{}×", u.visits)).weak().small(),
+                                );
+                                ui.vertical(|ui| {
+                                    if !u.title.is_empty() {
+                                        ui.label(&u.title);
+                                    }
+                                    ui.label(egui::RichText::new(&u.url).weak().small());
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "last visit {}",
+                                            fmt_ts(u.last_visit)
+                                        ))
+                                        .weak()
+                                        .small(),
+                                    );
+                                    if !u.tracking_params.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "tracking parameters: {}",
+                                                u.tracking_params
+                                            ))
+                                            .color(severity_color(ui, "medium"))
+                                            .small(),
+                                        );
+                                    }
+                                });
+                            });
+                            ui.separator();
+                        }
+                    });
+                });
+        }
+        if close {
+            self.detail_host = None;
+            self.detail_urls.clear();
+        }
+    }
+
+    fn ui_cookies(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Filter:");
+            ui.text_edit_singleline(&mut self.filter);
+            ui.label(
+                egui::RichText::new(
+                    "Names and flags only; cookie values are never read.",
+                )
+                .weak()
+                .small(),
+            );
+        });
+        ui.add_space(4.0);
+
+        let needle = self.filter.to_lowercase();
+        let rows: Vec<&views::CookieView> = self
+            .data
+            .cookies
+            .iter()
+            .filter(|c| {
+                needle.is_empty()
+                    || c.host.contains(&needle)
+                    || c.name.to_lowercase().contains(&needle)
+            })
+            .collect();
+
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .column(Column::auto().at_least(200.0))
+            .column(Column::auto().at_least(180.0))
+            .column(Column::auto().at_least(90.0))
+            .column(Column::auto().at_least(70.0))
+            .column(Column::auto().at_least(130.0))
+            .column(Column::auto().at_least(90.0))
+            .column(Column::remainder())
+            .header(20.0, |mut h| {
+                for label in [
+                    "Domain", "Name", "SameSite", "Flags", "Expires", "Partitioned", "Profile",
+                ] {
+                    h.col(|ui| {
+                        ui.strong(label);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(20.0, rows.len(), |mut row| {
+                    let c = rows[row.index()];
+                    row.col(|ui| {
+                        ui.label(&c.host);
+                    });
+                    row.col(|ui| {
+                        ui.label(&c.name);
+                    });
+                    row.col(|ui| {
+                        if c.samesite == "None" {
+                            ui.label(
+                                egui::RichText::new("None").color(severity_color(ui, "medium")),
+                            );
+                        } else {
+                            ui.label(&c.samesite);
+                        }
+                    });
+                    row.col(|ui| {
+                        let mut flags = Vec::new();
+                        if c.secure {
+                            flags.push("Secure");
+                        }
+                        if c.httponly {
+                            flags.push("HttpOnly");
+                        }
+                        ui.label(flags.join(" "));
+                    });
+                    row.col(|ui| {
+                        ui.label(if c.persistent {
+                            fmt_ts(c.expires_at)
+                        } else {
+                            "session".into()
+                        });
+                    });
+                    row.col(|ui| {
+                        ui.label(if c.partitioned { "yes" } else { "no" });
+                    });
+                    row.col(|ui| {
+                        ui.label(&c.profile);
+                    });
+                });
+            });
+    }
+
+    fn ui_storage(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new(
+                "Local Storage, IndexedDB, service workers and caches. These survive clearing \
+                 cookies. A dash means the store does not report a per-origin size.",
+            )
+            .weak()
+            .small(),
+        );
+        ui.add_space(4.0);
+
+        let rows = &self.data.storage;
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .column(Column::auto().at_least(300.0))
+            .column(Column::auto().at_least(130.0))
+            .column(Column::auto().at_least(90.0))
+            .column(Column::auto().at_least(150.0))
+            .column(Column::remainder())
+            .header(20.0, |mut h| {
+                for label in ["Origin", "Kind", "Size", "Operator", "Profile"] {
+                    h.col(|ui| {
+                        ui.strong(label);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(20.0, rows.len(), |mut row| {
+                    let s = &rows[row.index()];
+                    row.col(|ui| {
+                        ui.label(&s.origin);
+                    });
+                    row.col(|ui| {
+                        ui.label(s.kind.replace('_', " "));
+                    });
+                    row.col(|ui| {
+                        ui.label(if s.size_bytes > 0 {
+                            fmt_bytes(s.size_bytes as u64)
+                        } else {
+                            "—".into()
+                        });
+                    });
+                    row.col(|ui| {
+                        ui.label(&s.owner);
+                    });
+                    row.col(|ui| {
+                        ui.label(&s.profile);
+                    });
+                });
+            });
+    }
+
+    fn ui_extensions(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if self.data.extensions.is_empty() {
+                ui.label("No extensions found.");
+                return;
+            }
+            for e in &self.data.extensions {
+                ui.horizontal_top(|ui| {
+                    let color = if e.risk >= 60 {
+                        severity_color(ui, "high")
+                    } else if e.risk >= 40 {
+                        severity_color(ui, "medium")
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("{:>3}", e.risk))
+                            .color(color)
+                            .strong(),
+                    );
+                    ui.vertical(|ui| {
+                        let state = match e.enabled {
+                            Some(false) => "  (disabled)",
+                            _ => "",
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("{} {}{}", e.name, e.version, state))
+                                .strong(),
+                        );
+                        ui.label(egui::RichText::new(&e.profile).weak().small());
+                        if !e.notes.is_empty() {
+                            ui.label(egui::RichText::new(&e.notes).weak());
+                        }
+                        if !e.host_permissions.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("hosts: {}", e.host_permissions))
+                                    .weak()
+                                    .small(),
+                            );
+                        }
+                        if !e.permissions.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("permissions: {}", e.permissions))
+                                    .weak()
+                                    .small(),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.separator();
+            }
+        });
+    }
+
+    fn ui_registry(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new(
+                "Read-only. “attention” means the value leaves some collection switched on.",
+            )
+            .weak()
+            .small(),
+        );
+        ui.add_space(4.0);
+
+        let rows = &self.data.registry;
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .column(Column::auto().at_least(80.0))
+            .column(Column::auto().at_least(220.0))
+            .column(Column::auto().at_least(110.0))
+            .column(Column::auto().at_least(260.0))
+            .column(Column::remainder())
+            .header(20.0, |mut h| {
+                for label in ["Verdict", "Setting", "Value", "Meaning", "Key"] {
+                    h.col(|ui| {
+                        ui.strong(label);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(20.0, rows.len(), |mut row| {
+                    let r = &rows[row.index()];
+                    row.col(|ui| {
+                        let color = match r.verdict.as_str() {
+                            "attention" => severity_color(ui, "medium"),
+                            "ok" => severity_color(ui, "ok"),
+                            _ => ui.visuals().weak_text_color(),
+                        };
+                        ui.label(egui::RichText::new(&r.verdict).color(color));
+                    });
+                    row.col(|ui| {
+                        ui.label(&r.value_name);
+                    });
+                    row.col(|ui| {
+                        ui.label(&r.value_data);
+                    });
+                    row.col(|ui| {
+                        ui.label(&r.meaning);
+                    });
+                    row.col(|ui| {
+                        ui.label(egui::RichText::new(&r.key_path).small());
+                    });
+                });
+            });
+    }
+
+    fn ui_profiles(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("Profiles read");
+            for p in &self.data.profiles {
+                ui.label(egui::RichText::new(&p.key).strong());
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}{} · {} visits · {} cookies",
+                        if p.display_name.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{} · ", p.display_name)
+                        },
+                        p.path,
+                        p.visits,
+                        p.cookies
+                    ))
+                    .weak()
+                    .small(),
+                );
+                ui.add_space(6.0);
+            }
+
+            if !self.data.warnings.is_empty() {
+                ui.add_space(10.0);
+                ui.heading("What could not be read");
+                for w in &self.data.warnings {
+                    ui.label(format!("{} — {}", w.profile, w.source));
+                    ui.label(egui::RichText::new(&w.message).weak().small());
+                    ui.add_space(4.0);
+                }
+            }
+
+            ui.add_space(14.0);
+            ui.heading("About this database");
+            ui.label(
+                egui::RichText::new(format!("{}", self.db_path.display()))
+                    .weak()
+                    .small(),
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} full URLs stored. “Purge stored URLs” removes them and keeps the \
+                     per-domain totals and findings.",
+                    self.data.url_count
+                ))
+                .weak()
+                .small(),
+            );
+        });
+    }
+}
+
+fn pretty_class(c: &str) -> String {
+    match c {
+        "first_party" => "visited site",
+        "adtech_exchange" => "ad exchange",
+        "tag_manager" => "tag manager",
+        "session_replay" => "session recording",
+        "fingerprinting" => "identity resolution",
+        "" => "-",
+        other => other,
+    }
+    .to_string()
+}
+
+fn severity_color(ui: &egui::Ui, severity: &str) -> egui::Color32 {
+    let dark = ui.visuals().dark_mode;
+    match severity {
+        "high" => {
+            if dark {
+                egui::Color32::from_rgb(242, 129, 122)
+            } else {
+                egui::Color32::from_rgb(179, 38, 30)
+            }
+        }
+        "medium" => {
+            if dark {
+                egui::Color32::from_rgb(224, 164, 88)
+            } else {
+                egui::Color32::from_rgb(154, 91, 0)
+            }
+        }
+        "low" => {
+            if dark {
+                egui::Color32::from_rgb(143, 166, 245)
+            } else {
+                egui::Color32::from_rgb(59, 91, 219)
+            }
+        }
+        "ok" => {
+            if dark {
+                egui::Color32::from_rgb(110, 197, 138)
+            } else {
+                egui::Color32::from_rgb(31, 122, 61)
+            }
+        }
+        _ => ui.visuals().weak_text_color(),
+    }
+}
