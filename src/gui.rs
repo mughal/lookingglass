@@ -15,28 +15,31 @@ use crate::util::{fmt_bytes, fmt_ts};
 use crate::views;
 
 pub fn run(db_path: PathBuf) -> anyhow::Result<()> {
+    // Where the window was last time, if that still fits the screen in front
+    // of us; otherwise a size and position worked out from the monitor's work
+    // area. Either way it opens fully on screen.
+    let geometry_path = crate::window_state::path_for(&db_path);
+    let g = crate::window_state::startup_geometry(&geometry_path);
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([g.w, g.h])
+        .with_position([g.x, g.y])
+        .with_min_inner_size([720.0, 480.0])
+        .with_clamp_size_to_monitor_size(true)
+        .with_title("Looking Glass — local browser privacy audit");
+    if g.maximized {
+        viewport = viewport.with_maximized(true);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            // Open maximized: that is the one size guaranteed to fit the
-            // monitor's working area, whatever the screen and whatever the
-            // taskbar takes. Centring alone was not enough — it measures the
-            // full screen height, so on a 1366x768 laptop the window still
-            // ended up behind the taskbar.
-            .with_maximized(true)
-            // The size the window restores to when un-maximized, kept small
-            // enough for a 768-tall screen.
-            .with_inner_size([1060.0, 600.0])
-            .with_min_inner_size([720.0, 480.0])
-            .with_clamp_size_to_monitor_size(true)
-            .with_title("Looking Glass — local browser privacy audit"),
-        centered: true,
+        viewport,
         ..Default::default()
     };
 
     eframe::run_native(
         "LookingGlass",
         options,
-        Box::new(move |_cc| Ok(Box::new(App::new(db_path)))),
+        Box::new(move |_cc| Ok(Box::new(App::new(db_path, geometry_path)))),
     )
     .map_err(|e| anyhow::anyhow!("starting the window: {e}"))
 }
@@ -86,6 +89,10 @@ struct App {
     unvisited_only: bool,
     /// Navigation pane shown as icons only, like a collapsed Explorer pane.
     nav_collapsed: bool,
+    geometry_path: PathBuf,
+    /// Last geometry written out, so a drag does not hit the disk every frame.
+    saved_geometry: Option<crate::window_state::Geometry>,
+    geometry_saved_at: f64,
     status: String,
     log: Vec<String>,
     worker: Option<Receiver<Msg>>,
@@ -135,9 +142,12 @@ impl Tab {
 }
 
 impl App {
-    fn new(db_path: PathBuf) -> App {
+    fn new(db_path: PathBuf, geometry_path: PathBuf) -> App {
         let mut app = App {
             db_path,
+            geometry_path,
+            saved_geometry: None,
+            geometry_saved_at: 0.0,
             store: None,
             run_id: None,
             runs: Vec::new(),
@@ -149,6 +159,7 @@ impl App {
             unvisited_only: false,
             nav_collapsed: false,
             status: String::new(),
+
             log: Vec::new(),
             worker: None,
             detail_host: None,
@@ -305,6 +316,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.pump_worker(ui.ctx());
+        self.remember_geometry(ui.ctx());
 
         egui::Panel::top("toolbar").show(ui, |ui| self.ui_toolbar(ui));
 
@@ -349,6 +361,45 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Keep the window's size and position on disk so the next run opens where
+    /// this one was left. Writes are throttled, so dragging does not hit the
+    /// disk every frame.
+    fn remember_geometry(&mut self, ctx: &egui::Context) {
+        let (outer, inner, maximized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect, v.inner_rect, v.maximized.unwrap_or(false))
+        });
+        let (Some(outer), Some(inner)) = (outer, inner) else {
+            return;
+        };
+
+        let now = ctx.input(|i| i.time);
+        let current = crate::window_state::Geometry {
+            x: outer.min.x,
+            y: outer.min.y,
+            w: inner.width(),
+            h: inner.height(),
+            maximized,
+        };
+
+        let changed = match self.saved_geometry {
+            None => true,
+            Some(prev) => {
+                prev.maximized != current.maximized
+                    || (prev.x - current.x).abs() > 1.0
+                    || (prev.y - current.y).abs() > 1.0
+                    || (prev.w - current.w).abs() > 1.0
+                    || (prev.h - current.h).abs() > 1.0
+            }
+        };
+
+        if changed && now - self.geometry_saved_at > 1.5 {
+            crate::window_state::save(&self.geometry_path, current);
+            self.saved_geometry = Some(current);
+            self.geometry_saved_at = now;
+        }
+    }
+
     /// Icon buttons for the actions, a search box, and the scan being viewed.
     /// Every icon carries a tooltip, so nothing depends on recognising a glyph.
     fn ui_toolbar(&mut self, ui: &mut egui::Ui) {
@@ -469,11 +520,9 @@ impl App {
     fn ui_nav(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
 
-        let toggle = if self.nav_collapsed {
-            "\u{25B8}"
-        } else {
-            "\u{2630}"
-        };
+        // Guillemets rather than a hamburger: U+2630 is in the bundled fonts'
+        // tables but did not render, and these are plain text that always will.
+        let toggle = if self.nav_collapsed { "\u{00BB}" } else { "\u{00AB}" };
         if ui
             .selectable_label(false, egui::RichText::new(toggle).size(16.0))
             .on_hover_text(if self.nav_collapsed {
@@ -586,16 +635,20 @@ impl App {
                 (format!("{high} / {medium}"), "high / medium findings"),
             ];
 
+            // Fixed-width cards, as many per row as the window can hold.
+            // A content-sized grid squeezed the columns until the figures
+            // themselves wrapped, so 1660 read as "16" above "60"; and
+            // horizontal_wrapped cannot measure a framed card before drawing
+            // it, so the row ran off the edge instead of wrapping.
+            const CARD_PITCH: f32 = 184.0;
+            let columns = ((ui.available_width() / CARD_PITCH).floor() as usize).max(1);
             egui::Grid::new("overview-cards")
-                .num_columns(3)
-                .spacing([18.0, 12.0])
+                .num_columns(columns)
+                .spacing([12.0, 12.0])
                 .show(ui, |ui| {
-                    for (i, (n, label)) in cards.iter().enumerate() {
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(n).size(24.0).strong());
-                            ui.label(egui::RichText::new(*label).weak().small());
-                        });
-                        if (i + 1) % 3 == 0 {
+                    for (i, (value, label)) in cards.iter().enumerate() {
+                        stat_card(ui, value, label);
+                        if (i + 1) % columns == 0 {
                             ui.end_row();
                         }
                     }
@@ -1144,6 +1197,27 @@ impl App {
             );
         });
     }
+}
+
+/// One figure and its caption, in a box of its own. The text is set to extend
+/// rather than wrap, so a number is never broken across lines.
+fn stat_card(ui: &mut egui::Ui, value: &str, label: &str) {
+    egui::Frame::group(ui.style())
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(146.0);
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(value).size(23.0).strong())
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
+                ui.add(
+                    egui::Label::new(egui::RichText::new(label).weak().small())
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            });
+        });
 }
 
 fn pretty_class(c: &str) -> String {

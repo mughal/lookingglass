@@ -17,6 +17,7 @@ mod report;
 mod scan;
 mod util;
 mod views;
+mod window_state;
 
 use anyhow::{bail, Result};
 use std::path::PathBuf;
