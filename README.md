@@ -65,6 +65,8 @@ cargo run --release -- scan --html report.html --open
 | `lookingglass fixes` | List the changes this tool can make for you |
 | `lookingglass fix <n>` | Show what fix `<n>` would change, then ask before doing it |
 | `lookingglass applied` / `undo <id>` | What has been changed, and how to put it back |
+| `lookingglass scans` | List every scan kept in the database |
+| `lookingglass delete-scan <n>` | Throw away scan `<n>`, or `old` to keep only the newest |
 | `lookingglass purge-urls` | Delete the stored full URLs, keep every total |
 | `lookingglass where` | Print the database path |
 
@@ -107,12 +109,17 @@ box — with an Explorer-style pane down the left:
 
 | View | |
 | --- | --- |
-| **Overview** | The figures at a glance, then **What to do**: the five distinct steps behind the findings that matter, each with its button where there is one, and the changes already made |
+| **Overview** | The figures at a glance, then **What to do**: the five distinct steps behind the findings that matter, each with its button where there is one |
 | **Findings** | Everything found, worst first, each with what it means and what to do about it |
+| **Fixed** | Every change this tool has made, with what it did and a way back. Kept apart from the findings on purpose — see *Once something is fixed* |
 | **Domains** | Every domain, with its operator, visits, cookies and storage — filter to trackers, or to ones you never visited |
 | **Search** | Full-text search over the page titles and URLs the scan kept |
 | **Cookies**, **Site storage**, **Extensions**, **Registry**, **Profiles** | The raw evidence behind the findings |
-| **Previous scans** | A folder per scan; open one to load it everywhere, or **All scans** to see what changed between them |
+| **Previous scans** | A folder per scan; open one to load it everywhere, or **All scans** to see what changed between them and to delete the ones you are done with |
+
+Clicking a finding — in the list or in **What to do** — opens it in full: what was
+found, **why it matters**, and what to do about it, with the button beside the
+explanation where there is one.
 
 The window remembers where you left it, and will not reopen off-screen if the
 monitor it was on is gone.
@@ -121,6 +128,8 @@ monitor it was on is gone.
 
 Heuristics over local evidence, most serious first:
 
+- **domains nothing can account for** holding site storage: not in the tracker
+  list, and with no history entry anywhere
 - tracker domains holding persistent site storage
 - domains with cookies here that you never visited
 - cookies that last over a year, and cross-site (`SameSite=None`) cookies
@@ -131,8 +140,18 @@ Heuristics over local evidence, most serious first:
 - typed URLs kept in the registry, which clearing browser history does not remove
 - tracking parameters (`gclid`, `fbclid`, `utm_*`) in visited URLs
 
+**A name you know ranks below one you do not.** Google, Facebook and GitHub
+holding storage is a trade you can judge: you can look up who they are, read
+what they say they do, and you are signed in to them on purpose. A host that is
+in no tracker list and in no history entry offers none of that — something
+embedded in a page left an identifier and nothing says whose. So those come
+first, and a per-site finding for a company with a name is marked medium rather
+than high. Clearing one of the unaccounted ones costs you nothing: there is no
+account there to be signed out of.
+
 Every finding carries a **What to do** line: where the setting lives in Chrome,
-Firefox or Windows Settings, and what changing it actually does. The app, the
+Firefox or Windows Settings, and what changing it actually does, and a **Why it
+matters** explanation of what someone can do with what was found. The app, the
 HTML report and `lookingglass scan` each lead with the five or six distinct
 steps behind the findings that matter, one step per piece of advice. Where the
 tool can carry a step out itself, the same finding has a button — see *Fixing
@@ -167,13 +186,51 @@ Three rules hold for all of them:
 - **Whatever is removed is kept.** Databases are copied and whole directories
   are moved, both into `backups/` beside the audit database. `lookingglass
   applied` lists what was changed and `lookingglass undo <id>` puts it back;
-  the app has an Undo beside each entry under "Changes made".
+  the app lists them under **Fixed**, each with its own "Put it back".
 - **Some things are never touched.** Saved passwords, cards and addresses are
   not deleted — a lost credential cannot be recovered from here. Extensions are
   not removed or disabled, because Chromium signs its own preferences and
   editing them makes it report corrupted settings and reset them. Service
   workers and cached responses are left to the browser's own "Delete site
   data". Those findings keep their advice and have no button.
+
+### Once something is fixed
+
+The window says what it did. A change closes with what was altered, how many
+rows or keys it touched, where the copy of what it removed went, and a **Put it
+back** where there is one — not a line in the status bar you might miss. If it
+could not be done, it says that instead, and nothing was touched.
+
+After that the job has to stop asking to be done. The figures on screen still
+belong to the scan, which was taken before the change, so the finding is still
+in the list — but it no longer appears in **What to do**, it is marked *Done
+since this scan* where it is listed, and it is listed again under **Fixed**
+with its own way back. A fix counts for a scan only if it happened after that
+scan was taken and has not been undone, so loading an older scan tells you what
+that scan saw, and the next scan simply does not report it.
+
+## Deleting scans
+
+Every scan is kept until you say otherwise, and they add up: each one stores
+every domain, cookie, storage origin and page title it saw. The **All scans**
+view has a delete button on each row and a **Delete all but the newest** beside
+the heading; right-clicking a scan in the navigation pane offers the same.
+Either way it says what goes with it and asks first.
+
+```powershell
+lookingglass scans
+```
+
+```powershell
+lookingglass delete-scan 3
+```
+
+`delete-scan old` keeps the newest scan and throws away the rest. Nothing on
+the machine changes: this only forgets what a scan recorded. Changes the tool
+made are *not* deleted with it — they describe the machine, not the scan, and
+stay under **Fixed** with their backups. Domains no remaining scan mentions are
+dropped, the search index is rebuilt and the file is vacuumed, so the database
+actually shrinks.
 
 ## Searching what was kept
 
@@ -190,8 +247,8 @@ so rather than looking empty.
 
 ## Comparing scans
 
-Every scan is kept. The navigation pane lists the recent ones, and **All scans**
-shows the whole history with the change from the scan before it — domains,
+Every scan is kept until you delete it. The navigation pane lists the recent
+ones, and **All scans** shows the whole history with the change from the scan before it — domains,
 cookies, storage, extensions and findings, so you can see what blocking
 third-party cookies or removing an extension actually did. Clicking a scan loads
 it into every view.
@@ -267,7 +324,11 @@ classification, extension scoring, LevelDB origin parsing, search queries built
 from typed text, and each way a fix changes something — cookies deleted by host
 with subdomains left alone, one origin's Local Storage keys going while another
 origin's stay, an IndexedDB directory moved to the backup and brought back, and
-a registry value written and put back.
+a registry value written and put back. It also covers the two pieces of
+bookkeeping that are easy to get subtly wrong: deleting a scan takes that
+scan's rows and the hosts only it saw while leaving the other scan and the
+record of changes made intact, and a finding counts as handled only when its
+own fix was carried out after the scan and not undone.
 
 ## Limits worth knowing
 

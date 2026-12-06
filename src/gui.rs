@@ -48,6 +48,9 @@ pub fn run(db_path: PathBuf) -> anyhow::Result<()> {
 enum Tab {
     Overview,
     Findings,
+    /// Changes this tool has made, kept apart from the findings so a scan's
+    /// figures and the work already done are never read as the same thing.
+    Fixed,
     Domains,
     /// Full-text search over the page titles and URLs this scan kept.
     Search,
@@ -112,6 +115,12 @@ struct App {
     search_run: Option<i64>,
     /// A fix waiting for the person to say yes, with what it would change.
     pending: Option<Pending>,
+    /// What the last change did, shown until it is dismissed.
+    done: Option<Done>,
+    /// A finding the person asked to have explained.
+    explaining: Option<views::FindingView>,
+    /// What is waiting to be deleted, once it is confirmed.
+    confirm_delete: Option<DeleteWhat>,
     /// Fixes already carried out, newest first.
     applied: Vec<views::FixLogView>,
 }
@@ -122,6 +131,23 @@ struct Pending {
     preview: crate::fix::Preview,
 }
 
+/// Which scans a confirmation is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeleteWhat {
+    One(i64),
+    AllButNewest,
+}
+
+/// What just happened, so the window says it rather than leaving the person to
+/// guess from a status line.
+struct Done {
+    title: String,
+    summary: String,
+    details: Vec<String>,
+    /// The log entry to undo, when this one can be undone.
+    undo_id: Option<i64>,
+}
+
 impl Tab {
     /// Icon, label. Icons are drawn from the fonts egui bundles, so no extra
     /// font or image assets are needed.
@@ -129,6 +155,7 @@ impl Tab {
         match self {
             Tab::Overview => "\u{1F4CA}",   // bar chart
             Tab::Findings => "\u{26A0}",    // warning sign
+            Tab::Fixed => "\u{2714}",       // check mark
             Tab::Domains => "\u{1F310}",    // globe
             Tab::Search => "\u{1F50D}",     // magnifier
             Tab::Cookies => "\u{1F36A}",    // cookie
@@ -144,6 +171,7 @@ impl Tab {
         match self {
             Tab::Overview => "Overview",
             Tab::Findings => "Findings",
+            Tab::Fixed => "Fixed",
             Tab::Domains => "Domains",
             Tab::Search => "Search",
             Tab::Cookies => "Cookies",
@@ -155,9 +183,10 @@ impl Tab {
         }
     }
 
-    const ALL: [Tab; 9] = [
+    const ALL: [Tab; 10] = [
         Tab::Overview,
         Tab::Findings,
+        Tab::Fixed,
         Tab::Domains,
         Tab::Search,
         Tab::Cookies,
@@ -196,6 +225,9 @@ impl App {
             search_query: String::new(),
             search_run: None,
             pending: None,
+            done: None,
+            explaining: None,
+            confirm_delete: None,
             applied: Vec::new(),
         };
         match Store::open(&app.db_path) {
@@ -218,7 +250,7 @@ impl App {
     fn reload_runs(&mut self) {
         if let Some(store) = &self.store {
             self.runs = views::run_totals(&store.conn).unwrap_or_default();
-            self.applied = views::applied_fixes(&store.conn, 25).unwrap_or_default();
+            self.applied = views::applied_fixes(&store.conn, 500).unwrap_or_default();
         }
     }
 
@@ -237,15 +269,38 @@ impl App {
         let run_id = self.run_id.unwrap_or_default();
         match crate::fix::apply(&fix, store, run_id) {
             Ok(outcome) => {
-                let _ = store.log_fix(Some(run_id), fix.kind(), fix.subject(), &outcome);
-                self.status = format!(
-                    "{} — scan again to see it in the figures.",
-                    outcome.summary
-                );
+                let logged = store
+                    .log_fix(Some(run_id), fix.kind(), fix.subject(), &outcome)
+                    .ok();
+                self.status = format!("{} — it is listed under Fixed.", outcome.summary);
+                self.done = Some(Done {
+                    title: "Done".into(),
+                    summary: outcome.summary.clone(),
+                    details: outcome.details.clone(),
+                    undo_id: outcome.undo.as_ref().and(logged),
+                });
             }
-            Err(e) => self.status = format!("Not done: {e:#}"),
+            Err(e) => {
+                self.status = format!("Not done: {e:#}");
+                self.done = Some(Done {
+                    title: "Nothing was changed".into(),
+                    summary: format!("{e:#}"),
+                    details: vec![
+                        "Everything is as it was. If a browser holds the file, close it and \
+                         try again."
+                            .into(),
+                    ],
+                    undo_id: None,
+                });
+            }
         }
         self.reload_runs();
+        // The findings for the open scan now know this one is dealt with.
+        if let Some(id) = self.run_id {
+            if let Some(store) = &self.store {
+                self.data.findings = views::findings(&store.conn, id).unwrap_or_default();
+            }
+        }
     }
 
     fn undo_fix(&mut self, id: i64) {
@@ -261,11 +316,32 @@ impl App {
         match crate::fix::undo(&record.undo) {
             Ok(msg) => {
                 let _ = store.mark_undone(id);
-                self.status = format!("Undone: {msg}");
+                self.status = format!("Put back: {msg}");
+                self.done = Some(Done {
+                    title: "Put back".into(),
+                    summary: msg,
+                    details: vec![record.summary.clone()],
+                    undo_id: None,
+                });
             }
-            Err(e) => self.status = format!("Could not undo it: {e:#}"),
+            Err(e) => {
+                self.status = format!("Could not undo it: {e:#}");
+                self.done = Some(Done {
+                    title: "Could not put it back".into(),
+                    summary: format!("{e:#}"),
+                    details: vec![
+                        "The backup is still in the backups folder beside the database.".into(),
+                    ],
+                    undo_id: None,
+                });
+            }
         }
         self.reload_runs();
+        if let Some(run) = self.run_id {
+            if let Some(store) = &self.store {
+                self.data.findings = views::findings(&store.conn, run).unwrap_or_default();
+            }
+        }
     }
 
     fn load_run(&mut self, run_id: i64) {
@@ -430,10 +506,14 @@ impl eframe::App for App {
         });
 
         self.ui_fix_dialog(ui.ctx());
+        self.ui_done_dialog(ui.ctx());
+        self.ui_explain_dialog(ui.ctx());
+        self.ui_delete_dialog(ui.ctx());
 
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Overview => self.ui_overview(ui),
             Tab::Findings => self.ui_findings(ui),
+            Tab::Fixed => self.ui_fixed(ui),
             Tab::Domains => self.ui_domains(ui),
             Tab::Search => self.ui_search(ui),
             Tab::Cookies => self.ui_cookies(ui),
@@ -782,6 +862,7 @@ impl App {
             if self.nav_scans_open && !collapsed {
                 let current = self.run_id;
                 let mut want: Option<i64> = None;
+                let mut kill: Option<i64> = None;
 
                 for r in self.runs.iter().take(12) {
                     let open = current == Some(r.info.id);
@@ -799,19 +880,28 @@ impl App {
                         twisty: None,
                         collapsed,
                     };
-                    if nav_row(ui, &row)
-                        .on_hover_text(format!(
-                            "Open scan {} — {}\n{} domains, {} cookies, {} findings",
-                            r.info.id,
-                            fmt_ts(r.info.started_at),
-                            r.domains,
-                            r.cookies,
-                            r.findings
-                        ))
-                        .clicked()
-                    {
+                    let response = nav_row(ui, &row).on_hover_text(format!(
+                        "Open scan {} — {}\n{} domains, {} cookies, {} findings\n\
+                         Right-click to delete it",
+                        r.info.id,
+                        fmt_ts(r.info.started_at),
+                        r.domains,
+                        r.cookies,
+                        r.findings
+                    ));
+                    if response.clicked() {
                         want = Some(r.info.id);
                     }
+                    response.context_menu(|ui| {
+                        if ui.button("Open this scan").clicked() {
+                            want = Some(r.info.id);
+                            ui.close();
+                        }
+                        if ui.button("Delete this scan").clicked() {
+                            kill = Some(r.info.id);
+                            ui.close();
+                        }
+                    });
                 }
 
                 if self.runs.len() > 12 {
@@ -832,6 +922,9 @@ impl App {
 
                 if let Some(id) = want {
                     self.load_run(id);
+                }
+                if let Some(id) = kill {
+                    self.confirm_delete = Some(DeleteWhat::One(id));
                 }
             }
 
@@ -858,6 +951,7 @@ impl App {
         let n = match tab {
             Tab::Overview => return None,
             Tab::Findings => d.findings.len(),
+            Tab::Fixed => self.applied.iter().filter(|f| f.undone_at.is_none()).count(),
             Tab::Domains => d.domains.len(),
             Tab::Search => return None,
             Tab::Cookies => d.cookies.len(),
@@ -887,7 +981,8 @@ impl App {
         let medium = d.findings.iter().filter(|f| f.severity == "medium").count();
 
         let mut wanted: Option<crate::fix::Fix> = None;
-        let mut undo: Option<i64> = None;
+        let mut explain: Option<views::FindingView> = None;
+        let mut show_fixed = false;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(4.0);
@@ -944,15 +1039,16 @@ impl App {
                 });
 
             // The shortest answer to "so what should I do?": the actions behind
-            // the findings that matter most, each one said once.
+            // the findings that matter most, each one said once, and with
+            // anything already dealt with left out.
             let todo = views::top_actions(&d.findings, 5);
             if !todo.is_empty() {
                 ui.add_space(20.0);
                 ui.heading("What to do");
                 ui.label(
                     egui::RichText::new(
-                        "Steps for you to take in your browser or in Windows. Looking Glass \
-                         changes nothing itself \u{2014} it only reads.",
+                        "Click a step to see what the risk actually is. Where the tool can \
+                         carry one out, the button says what it would change and asks first.",
                     )
                     .weak()
                     .small(),
@@ -967,20 +1063,37 @@ impl App {
                                 .strong(),
                         );
                         ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(&f.title).strong());
+                            if ui
+                                .add(
+                                    egui::Label::new(egui::RichText::new(&f.title).strong())
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text("What the risk is, and what to do about it")
+                                .clicked()
+                            {
+                                explain = Some((*f).clone());
+                            }
                             ui.label(&f.action);
-                            if let Some(fix) = crate::fix::Fix::parse(&f.fix) {
-                                ui.add_space(4.0);
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
                                 if ui
-                                    .button(fix.button_label())
-                                    .on_hover_text(
-                                        "Shows what would change and asks before doing it",
-                                    )
+                                    .small_button("\u{2139} Why this matters")
                                     .clicked()
                                 {
-                                    wanted = Some(fix);
+                                    explain = Some((*f).clone());
                                 }
-                            }
+                                if let Some(fix) = crate::fix::Fix::parse(&f.fix) {
+                                    if ui
+                                        .button(fix.button_label())
+                                        .on_hover_text(
+                                            "Shows what would change and asks before doing it",
+                                        )
+                                        .clicked()
+                                    {
+                                        wanted = Some(fix);
+                                    }
+                                }
+                            });
                         });
                     });
                     ui.add_space(8.0);
@@ -988,42 +1101,30 @@ impl App {
             }
 
             if !self.applied.is_empty() {
+                let live = self
+                    .applied
+                    .iter()
+                    .filter(|f| f.undone_at.is_none())
+                    .count();
                 ui.add_space(18.0);
-                ui.heading("Changes made");
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{live} change(s) already made"))
+                            .strong(),
+                    );
+                    if ui.button("See what was changed").clicked() {
+                        show_fixed = true;
+                    }
+                });
                 ui.label(
                     egui::RichText::new(
-                        "What this tool changed, newest first. Whatever it removed was \
-                         copied to the backups folder beside the database first.",
+                        "They are listed under Fixed, each with a way back where there is \
+                         one. A finding dealt with there drops out of the list above, so the \
+                         same job is never asked for twice.",
                     )
                     .weak()
                     .small(),
                 );
-                ui.add_space(4.0);
-                for f in &self.applied {
-                    ui.horizontal_top(|ui| {
-                        ui.label(
-                            egui::RichText::new(fmt_ts(f.applied_at))
-                                .weak()
-                                .small(),
-                        );
-                        ui.vertical(|ui| {
-                            ui.label(&f.summary);
-                            if !f.details.is_empty() {
-                                ui.label(egui::RichText::new(&f.details).weak().small());
-                            }
-                            if f.undone_at.is_some() {
-                                ui.label(
-                                    egui::RichText::new("Undone")
-                                        .color(severity_color(ui, "ok"))
-                                        .small(),
-                                );
-                            } else if !f.undo.is_empty() && ui.button("Undo").clicked() {
-                                undo = Some(f.id);
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                }
             }
 
             if !d.data_stores.is_empty() {
@@ -1067,23 +1168,38 @@ impl App {
         if let Some(fix) = wanted {
             self.ask_to_fix(fix);
         }
-        if let Some(id) = undo {
-            self.undo_fix(id);
+        if let Some(f) = explain {
+            self.explaining = Some(f);
+        }
+        if show_fixed {
+            self.tab = Tab::Fixed;
         }
     }
 
     fn ui_findings(&mut self, ui: &mut egui::Ui) {
+        let mut wanted: Option<crate::fix::Fix> = None;
+        let mut explain: Option<views::FindingView> = None;
+
         egui::ScrollArea::vertical().show(ui, |ui| {
             if self.data.findings.is_empty() {
                 ui.label("No findings for this scan.");
                 return;
             }
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(
+                    "Worst first. Click one to see what the risk actually is. A host you \
+                     recognise ranks below one that nothing here can account for.",
+                )
+                .weak()
+                .small(),
+            );
+            ui.add_space(8.0);
+
             // Inside a horizontal layout a column has no width of its own, so
             // the text would run off the edge instead of wrapping. Measure
             // first, and hand the column what is left after the badge.
             let text_width = (ui.available_width() - 86.0).max(260.0);
-
-            let mut wanted: Option<crate::fix::Fix> = None;
 
             for f in &self.data.findings {
                 let color = severity_color(ui, &f.severity);
@@ -1097,7 +1213,16 @@ impl App {
                     ui.vertical(|ui| {
                         ui.set_max_width(text_width);
                         ui.label(egui::RichText::new(&f.category).weak().small());
-                        ui.label(egui::RichText::new(&f.title).strong());
+                        if ui
+                            .add(
+                                egui::Label::new(egui::RichText::new(&f.title).strong())
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("What the risk is, and what to do about it")
+                            .clicked()
+                        {
+                            explain = Some(f.clone());
+                        }
                         ui.label(egui::RichText::new(&f.detail).weak());
                         if !f.action.is_empty() {
                             ui.add_space(4.0);
@@ -1112,28 +1237,48 @@ impl App {
                                 ui.label(egui::RichText::new(&f.action).small());
                             });
                         }
-                        if let Some(fix) = crate::fix::Fix::parse(&f.fix) {
-                            ui.add_space(5.0);
-                            if ui
-                                .button(fix.button_label())
-                                .on_hover_text(
-                                    "Shows what would change and asks before doing it",
-                                )
-                                .clicked()
-                            {
-                                wanted = Some(fix);
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("\u{2139} Why this matters").clicked() {
+                                explain = Some(f.clone());
                             }
-                        }
+                            if f.handled {
+                                // The figures are the scan's, so this finding is
+                                // still here; the work, though, is done.
+                                ui.label(
+                                    egui::RichText::new("\u{2714} Done since this scan")
+                                        .color(severity_color(ui, "ok"))
+                                        .small(),
+                                )
+                                .on_hover_text(
+                                    "This tool carried this one out. It is listed under Fixed, \
+                                     and the next scan will not report it.",
+                                );
+                            } else if let Some(fix) = crate::fix::Fix::parse(&f.fix) {
+                                if ui
+                                    .button(fix.button_label())
+                                    .on_hover_text(
+                                        "Shows what would change and asks before doing it",
+                                    )
+                                    .clicked()
+                                {
+                                    wanted = Some(fix);
+                                }
+                            }
+                        });
                     });
                 });
                 ui.add_space(10.0);
                 ui.separator();
             }
-
-            if let Some(fix) = wanted {
-                self.ask_to_fix(fix);
-            }
         });
+
+        if let Some(fix) = wanted {
+            self.ask_to_fix(fix);
+        }
+        if let Some(f) = explain {
+            self.explaining = Some(f);
+        }
     }
 
     /// Every scan, newest first, with the change from the scan before it.
@@ -1143,34 +1288,49 @@ impl App {
             ui.label("No scans yet.");
             return;
         }
+        let mut bulk = false;
 
         ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(
-                "Click a scan to load it. The arrows compare each scan with the one before it, \
-                 so you can see what a change of settings did.",
-            )
-            .weak()
-            .small(),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(
+                    "Click a scan to load it. The arrows compare each scan with the one \
+                     before it, so you can see what a change of settings did.",
+                )
+                .weak()
+                .small(),
+            );
+            if self.runs.len() > 1
+                && ui
+                    .small_button("Delete all but the newest")
+                    .on_hover_text("Throws away the older scans and keeps the latest one")
+                    .clicked()
+            {
+                bulk = true;
+            }
+        });
         ui.add_space(6.0);
-
         let current = self.run_id;
         let runs = self.runs.clone();
         let mut want: Option<i64> = None;
+        let mut delete: Option<i64> = None;
 
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
-            .column(Column::auto().at_least(56.0))
-            .column(Column::auto().at_least(140.0))
-            .column(Column::auto().at_least(64.0))
-            .column(Column::auto().at_least(104.0))
-            .column(Column::auto().at_least(104.0))
-            .column(Column::auto().at_least(128.0))
-            .column(Column::auto().at_least(84.0))
-            .column(Column::auto().at_least(152.0))
-            .column(Column::remainder())
+            // Widths are given, not measured: `auto` columns grew to fill the
+            // whole table and left nothing for the last one, so the delete
+            // button was pushed off the right edge. Each is still draggable.
+            .column(Column::initial(52.0).at_least(44.0))
+            .column(Column::initial(142.0).at_least(96.0))
+            .column(Column::initial(62.0).at_least(56.0))
+            .column(Column::initial(100.0).at_least(72.0))
+            .column(Column::initial(100.0).at_least(72.0))
+            .column(Column::initial(124.0).at_least(80.0))
+            .column(Column::initial(84.0).at_least(64.0))
+            .column(Column::initial(152.0).at_least(96.0))
+            .column(Column::initial(76.0).at_least(56.0))
+            .column(Column::exact(44.0))
             .header(20.0, |mut h| {
                 for label in [
                     "Scan",
@@ -1182,6 +1342,7 @@ impl App {
                     "Extensions",
                     "Findings",
                     "Warnings",
+                    "",
                 ] {
                     h.col(|ui| {
                         ui.strong(label);
@@ -1258,11 +1419,26 @@ impl App {
                     row.col(|ui| {
                         ui.label(r.info.warnings.to_string());
                     });
+                    row.col(|ui| {
+                        if ui
+                            .small_button("\u{1F5D1}")
+                            .on_hover_text(format!("Delete scan {}", r.info.id))
+                            .clicked()
+                        {
+                            delete = Some(r.info.id);
+                        }
+                    });
                 });
             });
 
         if let Some(id) = want {
             self.load_run(id);
+        }
+        if let Some(id) = delete {
+            self.confirm_delete = Some(DeleteWhat::One(id));
+        }
+        if bulk {
+            self.confirm_delete = Some(DeleteWhat::AllButNewest);
         }
     }
 
@@ -1876,6 +2052,406 @@ impl App {
 
 /// One figure and its caption, in a box of its own. The text is set to extend
 /// rather than wrap, so a number is never broken across lines.
+impl App {
+    /// Delete one scan, or every scan but the newest.
+    fn delete_scans(&mut self, ids: &[i64]) {
+        let Some(store) = &mut self.store else { return };
+        let was_open = self.run_id;
+        match store.delete_runs(ids) {
+            Ok(()) => {
+                self.status = match ids.len() {
+                    1 => format!("Scan {} and everything it recorded are gone.", ids[0]),
+                    n => format!("{n} scans and everything they recorded are gone."),
+                };
+                self.reload_runs();
+                if was_open.map(|id| ids.contains(&id)).unwrap_or(false) {
+                    match self.runs.first().map(|r| r.info.id) {
+                        Some(next) => self.load_run(next),
+                        None => {
+                            self.run_id = None;
+                            self.data = Data::default();
+                            self.search_hits.clear();
+                            self.status = "No scans left. Press the scan button to take one."
+                                .into();
+                        }
+                    }
+                }
+            }
+            Err(e) => self.status = format!("Nothing was deleted: {e:#}"),
+        }
+    }
+
+    /// Deleting a scan throws away evidence, so it asks first and says what
+    /// goes with it.
+    fn ui_delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(what) = self.confirm_delete else { return };
+        let newest = self.runs.first().map(|r| r.info.id);
+        let ids: Vec<i64> = match what {
+            DeleteWhat::One(id) => vec![id],
+            DeleteWhat::AllButNewest => self
+                .runs
+                .iter()
+                .map(|r| r.info.id)
+                .filter(|id| Some(*id) != newest)
+                .collect(),
+        };
+        let totals: Vec<views::RunTotals> = self
+            .runs
+            .iter()
+            .filter(|r| ids.contains(&r.info.id))
+            .cloned()
+            .collect();
+        let mut close = false;
+        let mut go = false;
+
+        egui::Window::new("Delete scans")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                match (what, totals.first()) {
+                    (DeleteWhat::One(_), Some(r)) => {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Scan {} \u{2014} {}",
+                                r.info.id,
+                                fmt_ts(r.info.started_at)
+                            ))
+                            .strong()
+                            .size(15.0),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(format!(
+                            "Its {} domains, {} cookies, {} of site storage and {} findings \
+                             go with it, and so do the page titles and URLs it kept.",
+                            r.domains,
+                            r.cookies,
+                            fmt_bytes(r.storage_bytes.max(0) as u64),
+                            r.findings
+                        ));
+                    }
+                    (DeleteWhat::AllButNewest, _) => {
+                        ui.label(
+                            egui::RichText::new(format!("{} older scans", ids.len()))
+                                .strong()
+                                .size(15.0),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(match newest {
+                            Some(id) => format!(
+                                "Everything except scan {id}, the newest one, which stays. \
+                                 Comparing scans needs more than one, so you lose the history \
+                                 of what changed."
+                            ),
+                            None => "There is nothing to delete.".into(),
+                        });
+                    }
+                    _ => {
+                        ui.label("That scan is no longer here.");
+                    }
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Nothing on this machine changes \u{2014} this only throws away what \
+                         the scans recorded. Changes the tool has made are kept, and stay \
+                         listed under Fixed. It cannot be undone.",
+                    )
+                    .weak()
+                    .small(),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !ids.is_empty(),
+                            egui::Button::new(
+                                egui::RichText::new(match ids.len() {
+                                    1 => "Delete it".to_string(),
+                                    n => format!("Delete {n} scans"),
+                                })
+                                .color(severity_color(ui, "high")),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        go = true;
+                        close = true;
+                    }
+                    if ui.button("Keep them").clicked() {
+                        close = true;
+                    }
+                });
+            });
+
+        if close {
+            self.confirm_delete = None;
+        }
+        if go {
+            self.delete_scans(&ids);
+        }
+    }
+
+    /// What the last change did. A status line is too easy to miss for
+    /// something that altered the machine.
+    fn ui_done_dialog(&mut self, ctx: &egui::Context) {
+        let Some(done) = &self.done else { return };
+        let title = done.title.clone();
+        let summary = done.summary.clone();
+        let details = done.details.clone();
+        let undo_id = done.undo_id;
+        let mut close = false;
+        let mut show_list = false;
+        let mut undo: Option<i64> = None;
+
+        egui::Window::new(&title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(560.0);
+                ui.label(egui::RichText::new(&summary).strong().size(15.0));
+                if !details.is_empty() {
+                    ui.add_space(8.0);
+                    for line in &details {
+                        ui.label(line);
+                    }
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(if undo_id.is_some() {
+                        "A copy of what was removed is in the backups folder beside the \
+                         database. The figures on screen are from the scan, so they still \
+                         show what it saw \u{2014} scan again to see the difference."
+                    } else {
+                        "The figures on screen are from the scan, so they still show what it \
+                         saw \u{2014} scan again to see the difference."
+                    })
+                    .weak()
+                    .small(),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                    if let Some(id) = undo_id {
+                        if ui
+                            .button("Put it back")
+                            .on_hover_text("Restore what this change removed")
+                            .clicked()
+                        {
+                            undo = Some(id);
+                            close = true;
+                        }
+                    }
+                    if ui.button("See it under Fixed").clicked() {
+                        show_list = true;
+                        close = true;
+                    }
+                });
+            });
+
+        if close {
+            self.done = None;
+        }
+        if show_list {
+            self.tab = Tab::Fixed;
+        }
+        if let Some(id) = undo {
+            self.tab = Tab::Fixed;
+            self.undo_fix(id);
+        }
+    }
+
+    /// A finding in full: what was found, what someone can do with it, and what
+    /// to do about it. Reached by clicking the finding anywhere it is listed.
+    fn ui_explain_dialog(&mut self, ctx: &egui::Context) {
+        let Some(f) = &self.explaining else { return };
+        let f = f.clone();
+        let mut close = false;
+        let mut wanted: Option<crate::fix::Fix> = None;
+
+        egui::Window::new("What this means")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(600.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(640.0);
+                let color = severity_color(ui, &f.severity);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(f.severity.to_uppercase())
+                            .color(color)
+                            .strong()
+                            .small(),
+                    );
+                    ui.label(egui::RichText::new(&f.category).weak().small());
+                });
+                ui.label(egui::RichText::new(&f.title).strong().size(16.0));
+                ui.add_space(10.0);
+
+                egui::ScrollArea::vertical()
+                    .max_height(420.0)
+                    .show(ui, |ui| {
+                        if !f.detail.is_empty() {
+                            ui.label(egui::RichText::new("What was found").strong().small());
+                            ui.label(&f.detail);
+                            ui.add_space(10.0);
+                        }
+                        ui.label(
+                            egui::RichText::new("Why it matters")
+                                .color(color)
+                                .strong()
+                                .small(),
+                        );
+                        ui.label(crate::analysis::risk_note(&f.category));
+                        if !f.action.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(egui::RichText::new("What to do").strong().small());
+                            ui.label(&f.action);
+                        }
+                    });
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                    if f.handled {
+                        ui.label(
+                            egui::RichText::new(
+                                "\u{2714} Already done \u{2014} it is listed under Fixed.",
+                            )
+                            .color(severity_color(ui, "ok")),
+                        );
+                    } else if let Some(fix) = crate::fix::Fix::parse(&f.fix) {
+                        if ui
+                            .button(fix.button_label())
+                            .on_hover_text("Shows what would change and asks before doing it")
+                            .clicked()
+                        {
+                            wanted = Some(fix);
+                            close = true;
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new(
+                                "No button for this one: it is a setting to change, or it \
+                                 covers several sites at once. Saved passwords, cards and \
+                                 extensions are never touched.",
+                            )
+                            .weak()
+                            .small(),
+                        );
+                    }
+                });
+            });
+
+        if close {
+            self.explaining = None;
+        }
+        if let Some(fix) = wanted {
+            self.ask_to_fix(fix);
+        }
+    }
+
+    /// Everything this tool has changed, apart from what any scan found. Kept
+    /// separate so a finding that has been dealt with is not read twice.
+    fn ui_fixed(&mut self, ui: &mut egui::Ui) {
+        let applied = self.applied.clone();
+        let mut undo: Option<i64> = None;
+
+        ui.add_space(4.0);
+        if applied.is_empty() {
+            ui.label("This tool has not changed anything on this machine.");
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(
+                    "Findings carry a button where the change is one the tool can make \
+                     safely. Whatever it removes is copied first, and what it did appears \
+                     here with a way back.",
+                )
+                .weak()
+                .small(),
+            );
+            return;
+        }
+
+        let live = applied.iter().filter(|f| f.undone_at.is_none()).count();
+        ui.label(
+            egui::RichText::new(format!(
+                "{live} change(s) in place, newest first. Whatever was removed was copied \
+                 into the backups folder beside the database first.",
+            ))
+            .weak()
+            .small(),
+        );
+        ui.add_space(8.0);
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let text_width = (ui.available_width() - 120.0).max(260.0);
+            for f in &applied {
+                let undone = f.undone_at.is_some();
+                ui.horizontal_top(|ui| {
+                    ui.label(
+                        egui::RichText::new(if undone { "\u{21BA}" } else { "\u{2714}" })
+                            .color(severity_color(ui, if undone { "medium" } else { "ok" }))
+                            .strong(),
+                    );
+                    ui.vertical(|ui| {
+                        ui.set_max_width(text_width);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} \u{00B7} {}",
+                                fmt_ts(f.applied_at),
+                                f.kind.replace('_', " ")
+                            ))
+                            .weak()
+                            .small(),
+                        );
+                        ui.label(egui::RichText::new(&f.summary).strong());
+                        for line in f.details.lines() {
+                            ui.label(egui::RichText::new(line).weak().small());
+                        }
+                        ui.add_space(4.0);
+                        if undone {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Put back {}",
+                                    fmt_ts(f.undone_at)
+                                ))
+                                .color(severity_color(ui, "ok"))
+                                .small(),
+                            );
+                        } else if f.undo.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No way back from this one.")
+                                    .weak()
+                                    .small(),
+                            );
+                        } else if ui
+                            .button("Put it back")
+                            .on_hover_text("Restore what this change removed")
+                            .clicked()
+                        {
+                            undo = Some(f.id);
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                ui.separator();
+            }
+        });
+
+        if let Some(id) = undo {
+            self.undo_fix(id);
+        }
+    }
+}
+
 fn stat_card(ui: &mut egui::Ui, value: &str, label: &str) {
     egui::Frame::group(ui.style())
         .corner_radius(8)

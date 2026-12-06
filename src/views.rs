@@ -106,6 +106,10 @@ pub struct FindingView {
     pub action: String,
     /// The fix the tool can carry out, as JSON, when there is one.
     pub fix: String,
+    /// True when this tool has already carried out this finding's fix since
+    /// the scan was taken. The figures still show what the scan saw, so
+    /// without this the advice would ask for something already done.
+    pub handled: bool,
 }
 
 /// One fix that was carried out.
@@ -179,7 +183,11 @@ pub struct UrlRow {
 pub fn top_actions(findings: &[FindingView], max: usize) -> Vec<&FindingView> {
     let mut candidates: Vec<&FindingView> = findings
         .iter()
-        .filter(|f| !f.action.is_empty() && matches!(f.severity.as_str(), "high" | "medium"))
+        .filter(|f| {
+            !f.action.is_empty()
+                && !f.handled
+                && matches!(f.severity.as_str(), "high" | "medium")
+        })
         .collect();
     candidates.sort_by_key(|f| {
         (
@@ -483,9 +491,12 @@ pub fn findings(conn: &Connection, run_id: i64) -> Result<Vec<FindingView>> {
                 COALESCE(action, ''), COALESCE(fix, '')
          FROM findings WHERE run_id = ?1
          ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END,
+                  -- The line that sums a group comes before the hosts in it,
+                  -- so the list reads as a summary and then its detail.
+                  CASE WHEN COALESCE(subject, '') = '' THEN 0 ELSE 1 END,
                   count DESC",
     )?;
-    let rows = stmt
+    let mut rows: Vec<FindingView> = stmt
         .query_map(params![run_id], |r| {
             Ok(FindingView {
                 severity: r.get(0)?,
@@ -496,8 +507,36 @@ pub fn findings(conn: &Connection, run_id: i64) -> Result<Vec<FindingView>> {
                 count: r.get(5)?,
                 action: r.get(6)?,
                 fix: r.get(7)?,
+                handled: false,
             })
         })?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    // Mark the ones already dealt with. A fix counts for this scan only if it
+    // happened after the scan was taken and has not been undone.
+    let done = fixes_since_scan(conn, run_id).unwrap_or_default();
+    if !done.is_empty() {
+        for f in rows.iter_mut() {
+            if let Some(fix) = crate::fix::Fix::parse(&f.fix) {
+                let key = (fix.kind().to_string(), fix.subject().unwrap_or_default());
+                f.handled = done.contains(&key);
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Fixes carried out since a scan was taken, as (kind, subject) pairs, with
+/// anything undone left out.
+fn fixes_since_scan(conn: &Connection, run_id: i64) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT kind, COALESCE(subject, '') FROM fix_log
+         WHERE undone_at IS NULL
+           AND applied_at >= COALESCE((SELECT started_at FROM scan_runs WHERE id = ?1), 0)",
+    )?;
+    let rows = stmt
+        .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .filter_map(|r| r.ok())
         .collect();
     Ok(rows)
@@ -779,5 +818,61 @@ mod tests {
         assert!(search_urls(&conn, 8, "loan", 10).unwrap().is_empty());
         // And an empty box asks nothing.
         assert!(search_urls(&conn, 7, "  ", 10).unwrap().is_empty());
+    }
+
+    /// The figures on screen belong to the scan, so a finding stays in the list
+    /// after its fix is carried out. It has to say so, and it must not be asked
+    /// for a second time.
+    #[test]
+    fn a_finding_whose_fix_was_carried_out_is_not_asked_for_again() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE scan_runs (id INTEGER PRIMARY KEY, started_at INTEGER);
+            CREATE TABLE findings (id INTEGER PRIMARY KEY, run_id INTEGER, severity TEXT,
+                category TEXT, title TEXT, detail TEXT, subject TEXT, count INTEGER,
+                action TEXT, fix TEXT);
+            CREATE TABLE fix_log (id INTEGER PRIMARY KEY, applied_at INTEGER, run_id INTEGER,
+                kind TEXT, subject TEXT, summary TEXT, details TEXT, undo TEXT, undone_at INTEGER);
+
+            INSERT INTO scan_runs VALUES (5, 1000);
+            INSERT INTO findings (run_id, severity, category, title, subject, count, action, fix)
+            VALUES
+              (5, 'high', 'Unaccounted site storage', 'a.test keeps data', 'a.test', 30,
+               'Clear a.test', '{"kind":"site_data","host":"a.test"}'),
+              (5, 'high', 'Unaccounted site storage', 'b.test keeps data', 'b.test', 20,
+               'Clear b.test', '{"kind":"site_data","host":"b.test"}'),
+              (5, 'medium', 'Third-party state', 'cookies from sites you never visited', '', 10,
+               'Block third-party cookies', '{"kind":"third_party_cookies"}');
+
+            -- Carried out after the scan: that one is done.
+            INSERT INTO fix_log (applied_at, kind, subject, summary)
+            VALUES (2000, 'site_data', 'a.test', 'cleared a.test');
+            -- Carried out before the scan, so this scan saw what came back.
+            INSERT INTO fix_log (applied_at, kind, subject, summary)
+            VALUES (500, 'site_data', 'b.test', 'cleared b.test');
+            -- Carried out and then undone, so it does not count at all.
+            INSERT INTO fix_log (applied_at, kind, subject, summary, undone_at)
+            VALUES (2000, 'third_party_cookies', NULL, 'deleted them', 2500);
+            "#,
+        )
+        .unwrap();
+
+        let found = findings(&conn, 5).unwrap();
+        let one = |t: &str| {
+            found
+                .iter()
+                .find(|f| f.title.starts_with(t))
+                .expect("finding")
+        };
+        assert!(one("a.test").handled);
+        assert!(!one("b.test").handled, "the scan saw it come back");
+        assert!(!one("cookies").handled, "it was put back");
+
+        // The advice asks for the two that are still outstanding, and says
+        // nothing about the one already done.
+        let steps = top_actions(&found, 5);
+        assert_eq!(steps.len(), 2);
+        assert!(steps.iter().all(|s| s.subject != "a.test"));
     }
 }

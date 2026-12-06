@@ -84,6 +84,8 @@ code { font: 12.5px/1.4 "Cascadia Mono", Consolas, monospace; color: var(--muted
 .finding .a { margin-top: 8px; font-size: 13.5px; color: var(--fg); border-top: 1px dashed var(--line);
   padding-top: 8px; }
 .finding .a b { color: currentColor; font-weight: 650; }
+.finding .w { margin-top: 8px; font-size: 13.5px; color: var(--muted); }
+.finding .w b { color: var(--fg); font-weight: 650; }
 .todo { counter-reset: step; }
 .todo li { margin: 10px 0; }
 .todo li b { display: block; color: var(--fg); }
@@ -135,8 +137,10 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; border-top: 1px
         if !steps.is_empty() {
             h.push_str("<h2>What to do</h2>\n");
             h.push_str(
-                "<p class=\"sub\">Steps for you to take in your browser or in Windows. \
-                 Looking Glass changes nothing itself &mdash; it only reads.</p>\n<ol class=\"todo\">\n",
+                "<p class=\"sub\">Steps to take, worst first. Where this tool can carry one \
+                 out itself there is a button for it in the app and a \
+                 <code>lookingglass fix</code> on the command line, and it keeps a copy of \
+                 whatever it removes.</p>\n<ol class=\"todo\">\n",
             );
             for f in steps {
                 let _ = write!(h, "<li><b>{}</b>{}</li>\n", esc(&f.title), esc(&f.action));
@@ -157,8 +161,18 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; border-top: 1px
             "low" => "low",
             _ => "info",
         };
+        let why = format!(
+            "<div class=\"w\"><b>Why it matters:</b> {}</div>",
+            esc(crate::analysis::risk_note(&f.category))
+        );
         let action = if f.action.is_empty() {
             String::new()
+        } else if f.handled {
+            format!(
+                "<div class=\"a\"><b>Done:</b> this tool carried this one out after the scan, \
+                 so the next scan will not report it. It was: {}</div>",
+                esc(&f.action)
+            )
         } else {
             format!(
                 "<div class=\"a\"><b>What to do:</b> {}</div>",
@@ -168,7 +182,8 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; border-top: 1px
         let _ = write!(
             h,
             "<div class=\"finding {class}\"><span class=\"badge\">{}</span> \
-             <span class=\"l\">{}</span><div class=\"t\">{}</div><div class=\"d\">{}</div>{}</div>\n",
+             <span class=\"l\">{}</span><div class=\"t\">{}</div><div class=\"d\">{}</div>\
+             {why}{}</div>\n",
             esc(&f.severity),
             esc(&f.category),
             esc(&f.title),

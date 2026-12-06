@@ -39,6 +39,8 @@ USAGE
     lookingglass fix <n> [--yes]      Show what fix <n> would change, then do it
     lookingglass applied              List the changes this tool has made
     lookingglass undo <id>            Put back what change <id> took away
+    lookingglass scans                List every scan kept in the database
+    lookingglass delete-scan <n>      Throw away scan <n> (or `old`: keep the newest)
     lookingglass where                Print the database path
 
 OPTIONS
@@ -207,6 +209,8 @@ fn main() -> Result<()> {
         "fix" => cmd_fix(&args),
         "applied" => cmd_applied(&args),
         "undo" => cmd_undo(&args),
+        "scans" => cmd_scans(&args),
+        "delete-scan" => cmd_delete_scan(&args),
         "purge-urls" => {
             let mut store = db::Store::open(&args.db)?;
             let n = store.purge_urls(args.run)?;
@@ -388,7 +392,7 @@ fn cmd_fix(args: &Args) -> Result<()> {
         }
     );
 
-    if !args.yes && !confirmed()? {
+    if !args.yes && !confirmed("Make this change?")? {
         println!("Left as it was.");
         return Ok(());
     }
@@ -407,9 +411,9 @@ fn cmd_fix(args: &Args) -> Result<()> {
 }
 
 /// Ask on the console. Anything but yes means no.
-fn confirmed() -> Result<bool> {
+fn confirmed(question: &str) -> Result<bool> {
     use std::io::Write as _;
-    print!("\nMake this change? [y/N] ");
+    print!("\n{question} [y/N] ");
     std::io::stdout().flush().ok();
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
@@ -436,6 +440,94 @@ fn cmd_applied(args: &Args) -> Result<()> {
             r.summary
         );
     }
+    Ok(())
+}
+
+/// Every scan in the store, newest first.
+fn cmd_scans(args: &Args) -> Result<()> {
+    let store = db::Store::open(&args.db)?;
+    let runs = views::run_totals(&store.conn)?;
+    if runs.is_empty() {
+        println!("No scans yet. `lookingglass scan` takes one.");
+        return Ok(());
+    }
+    println!(
+        "{:>4}  {:<20} {:>8} {:>8} {:>10} {:>9}",
+        "scan", "when", "domains", "cookies", "storage", "findings"
+    );
+    for r in &runs {
+        println!(
+            "{:>4}  {:<20} {:>8} {:>8} {:>10} {:>9}",
+            r.info.id,
+            crate::util::fmt_ts(r.info.started_at),
+            r.domains,
+            r.cookies,
+            crate::util::fmt_bytes(r.storage_bytes.max(0) as u64),
+            format!("{} ({} high)", r.findings, r.high)
+        );
+    }
+    println!(
+        "\n`lookingglass delete-scan <n>` throws one away; `delete-scan old` keeps only the \
+         newest."
+    );
+    Ok(())
+}
+
+/// Throw away a scan, or every scan but the newest. Nothing on the machine
+/// changes: this only forgets what a scan recorded.
+fn cmd_delete_scan(args: &Args) -> Result<()> {
+    let Some(which) = args.words.first() else {
+        bail!(
+            "say which scan, e.g. `lookingglass delete-scan 3`, or `delete-scan old` to keep \
+             only the newest — `lookingglass scans` lists them"
+        );
+    };
+
+    let mut store = db::Store::open(&args.db)?;
+    let runs = views::run_totals(&store.conn)?;
+    if runs.is_empty() {
+        println!("There are no scans to delete.");
+        return Ok(());
+    }
+
+    let ids: Vec<i64> = if which == "old" || which == "all-but-newest" {
+        runs.iter().skip(1).map(|r| r.info.id).collect()
+    } else {
+        let id: i64 = which
+            .parse()
+            .with_context(|| format!("{which} is not a scan number"))?;
+        if !runs.iter().any(|r| r.info.id == id) {
+            bail!("there is no scan {id} — `lookingglass scans` lists them");
+        }
+        vec![id]
+    };
+
+    if ids.is_empty() {
+        println!("There is only one scan, and `old` keeps the newest. Nothing to do.");
+        return Ok(());
+    }
+
+    for r in runs.iter().filter(|r| ids.contains(&r.info.id)) {
+        println!(
+            "Scan {} — {}: {} domains, {} cookies, {} findings, and the URLs it kept.",
+            r.info.id,
+            crate::util::fmt_ts(r.info.started_at),
+            r.domains,
+            r.cookies,
+            r.findings
+        );
+    }
+    println!(
+        "\nNothing on this machine changes. Changes the tool has made are kept and stay in \
+         `applied`. This cannot be undone."
+    );
+    if !args.yes && !confirmed(&format!("Delete {} scan(s)?", ids.len()))? {
+        println!("Left alone.");
+        return Ok(());
+    }
+
+    store.delete_runs(&ids)?;
+    println!("Deleted {} scan(s).", ids.len());
     Ok(())
 }
 

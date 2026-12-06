@@ -628,6 +628,61 @@ impl Store {
         Ok(())
     }
 
+    /// Delete scans and everything they recorded.
+    ///
+    /// The log of changes made is kept and only loses its link to the scan: it
+    /// records what happened to this machine, not what a scan saw. Domains no
+    /// remaining scan refers to go too, so the store does not keep growing a
+    /// list of hosts from scans that no longer exist.
+    pub fn delete_runs(&mut self, run_ids: &[i64]) -> Result<()> {
+        if run_ids.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        for run_id in run_ids {
+            for table in [
+                "urls",
+                "cookies",
+                "storage_origins",
+                "domain_activity",
+                "extensions",
+                "data_stores",
+                "registry_settings",
+                "findings",
+                "scan_warnings",
+            ] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE run_id = ?1"),
+                    params![run_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE fix_log SET run_id = NULL WHERE run_id = ?1",
+                params![run_id],
+            )?;
+            tx.execute("DELETE FROM scan_runs WHERE id = ?1", params![run_id])?;
+        }
+        tx.execute(
+            "DELETE FROM domains WHERE NOT EXISTS
+               (SELECT 1 FROM domain_activity a WHERE a.domain_id = domains.id)
+             AND NOT EXISTS
+               (SELECT 1 FROM cookies c WHERE c.domain_id = domains.id)
+             AND NOT EXISTS
+               (SELECT 1 FROM storage_origins s WHERE s.domain_id = domains.id)
+             AND NOT EXISTS
+               (SELECT 1 FROM urls u WHERE u.domain_id = domains.id)",
+            [],
+        )?;
+        tx.commit()?;
+        // The search index reads its rows from `urls`, so it has to be rebuilt
+        // once some of them are gone.
+        self.conn
+            .execute_batch("INSERT INTO urls_fts(urls_fts) VALUES('rebuild')")?;
+        self.domain_cache.clear();
+        self.conn.execute_batch("VACUUM")?;
+        Ok(())
+    }
+
     /// Delete the full-URL detail table. Aggregates and findings are untouched.
     pub fn purge_urls(&mut self, run_id: Option<i64>) -> Result<usize> {
         let n = match run_id {
@@ -658,5 +713,136 @@ fn max_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
         (Some(a), Some(b)) => Some(a.max(b)),
         (Some(a), None) => Some(a),
         (None, b) => b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A store in a throwaway file, deleted with the test.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(tag: &str) -> Temp {
+            let dir = std::env::temp_dir().join(format!(
+                "lookingglass-db-test-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Temp(dir)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Deleting a scan takes what that scan saw and nothing else: the other
+    /// scan is untouched, the record of changes made survives it, and a domain
+    /// no remaining scan mentions goes with it.
+    #[test]
+    fn deleting_a_scan_keeps_the_other_scan_and_the_record_of_changes() {
+        let temp = Temp::new("delete");
+        let mut store = Store::open(&temp.0.join("audit.db")).unwrap();
+
+        let first = store.begin_run("test").unwrap();
+        let gone = store.domain_id("only-in-first.test").unwrap();
+        let shared = store.domain_id("in-both.test").unwrap();
+        store.finish_run(first, 1, 0).unwrap();
+
+        let second = store.begin_run("test").unwrap();
+        store.finish_run(second, 1, 0).unwrap();
+
+        for (run, domain) in [(first, gone), (first, shared), (second, shared)] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO cookies (run_id, profile_id, domain_id, name, path, is_secure,
+                                          is_httponly, samesite, is_persistent)
+                     VALUES (?1, 1, ?2, 'sid', '/', 0, 0, 'Lax', 1)",
+                    params![run, domain],
+                )
+                .unwrap();
+        }
+        store
+            .conn
+            .execute(
+                "INSERT INTO findings (run_id, severity, category, title, count)
+                 VALUES (?1, 'high', 'Test', 'something', 1)",
+                params![first],
+            )
+            .unwrap();
+        store
+            .log_fix(
+                Some(first),
+                "site_data",
+                Some("in-both.test".into()),
+                &crate::fix::Outcome {
+                    summary: "cleared something".into(),
+                    details: vec![],
+                    undo: None,
+                },
+            )
+            .unwrap();
+
+        store.delete_runs(&[first]).unwrap();
+
+        let runs: Vec<i64> = store
+            .conn
+            .prepare("SELECT id FROM scan_runs ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(runs, vec![second], "only the other scan is left");
+
+        let cookies: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM cookies", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cookies, 1, "the deleted scan's cookies went with it");
+
+        let findings: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM findings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(findings, 0);
+
+        // The change made is still on the record, and no longer points at a
+        // scan that does not exist.
+        let (count, run_id): (i64, Option<i64>) = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*), MAX(run_id) FROM fix_log WHERE summary = 'cleared something'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(run_id, None);
+
+        // Hosts only that scan had seen are gone; the shared one stays.
+        let hosts: Vec<String> = store
+            .conn
+            .prepare("SELECT host FROM domains ORDER BY host")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(hosts, vec!["in-both.test".to_string()]);
+    }
+
+    #[test]
+    fn deleting_nothing_is_not_an_error() {
+        let temp = Temp::new("empty");
+        let mut store = Store::open(&temp.0.join("audit.db")).unwrap();
+        store.delete_runs(&[]).unwrap();
+        store.delete_runs(&[404]).unwrap();
     }
 }

@@ -270,14 +270,24 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
             });
             for (host, owner, size, kinds) in rows.iter().take(10) {
                 out.push(Finding {
-                    severity: Severity::High,
+                    // A named operator is a known quantity: you can look up
+                    // what Meta or Google does with it, and you probably use
+                    // the site. An unaccountable host is the worse case, and
+                    // gets its own finding below at the higher severity.
+                    severity: Severity::Medium,
                     category: "Persistent tracking".into(),
                     title: format!("{host} holds site storage"),
                     detail: format!(
-                        "{} across {} store(s){}.",
+                        "{} across {} store(s){}. {}",
                         crate::util::fmt_bytes(*size as u64),
                         kinds,
-                        if owner.is_empty() { String::new() } else { format!(", operated by {owner}") }
+                        if owner.is_empty() { String::new() } else { format!(", operated by {owner}") },
+                        if owner.is_empty() {
+                            "A known tracking host."
+                        } else {
+                            "Who holds this is known, and clearing it signs you out of that \
+                             site — judge it against how much you want to be signed in."
+                        }
                     ),
                     subject: Some(host.clone()),
                     fix: Some(
@@ -291,6 +301,80 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                          → Settings → Privacy and security → Third-party cookies \
                          → See all site data and permissions, search {host}, delete. In \
                          Firefox: Settings → Privacy & Security → Manage Data."
+                    ),
+                    count: *size,
+                });
+            }
+        }
+    }
+
+    // 1b. The same storage, held by hosts nobody can account for: not in the
+    //     tracker list, and with no history entry anywhere. With a known
+    //     company you can at least read their policy and decide; here there is
+    //     nothing to read and nothing to decide against.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT d.host, SUM(s.size_bytes), COUNT(*)
+             FROM storage_origins s JOIN domains d ON d.id = s.domain_id
+             WHERE s.run_id = ?1
+               AND COALESCE(d.classification, 'unknown') = 'unknown'
+               AND s.kind IN ('local_storage', 'indexeddb', 'service_worker', 'cache_storage')
+             GROUP BY d.host
+             ORDER BY 2 DESC",
+        )?;
+        let rows: Vec<(String, i64, i64)> = stmt
+            .query_map(params![run_id], |r| {
+                Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0), r.get(2)?))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        if !rows.is_empty() {
+            let names: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+            let total: i64 = rows.iter().map(|r| r.1).sum();
+            out.push(Finding {
+                severity: Severity::High,
+                category: "Unaccounted site storage".into(),
+                title: format!(
+                    "{} domains you cannot place are keeping data here",
+                    rows.len()
+                ),
+                detail: format!(
+                    "{} in all. None of these is in the tracker list, and none has a history \
+                     entry, so nothing on this machine says who they are or why they are \
+                     holding data. A site you use and recognise is a judgement you can make; \
+                     this is not. Most of it: {}.",
+                    crate::util::fmt_bytes(total.max(0) as u64),
+                    truncate_list(&names, 10)
+                ),
+                subject: None,
+                fix: None,
+                action: "Go through them and clear the ones you do not recognise — each has a \
+                         button here that clears that one host and leaves every other site \
+                         signed in. They come back if the page that set them is loaded again, \
+                         so blocking third-party cookies and running a content blocker is what \
+                         keeps them away."
+                    .into(),
+                count: rows.len() as i64,
+            });
+            for (host, size, kinds) in rows.iter().take(10) {
+                out.push(Finding {
+                    severity: Severity::High,
+                    category: "Unaccounted site storage".into(),
+                    title: format!("{host} — not visited, not a known name"),
+                    detail: format!(
+                        "{} across {} store(s). It was left by something embedded in a page \
+                         you did open. Clearing it costs you nothing you would notice, because \
+                         you have no account here to be signed out of.",
+                        crate::util::fmt_bytes(*size as u64),
+                        kinds
+                    ),
+                    subject: Some(host.clone()),
+                    fix: Some(crate::fix::Fix::SiteData { host: host.clone() }.to_json()),
+                    action: format!(
+                        "Clear {host} and nothing else. By hand: Chrome → Settings → Privacy \
+                         and security → Third-party cookies → See all site data and \
+                         permissions, search {host}, delete."
                     ),
                     count: *size,
                 });
@@ -609,7 +693,8 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
                 action: "Clear them from Internet Explorer’s own history (run inetcpl.cpl \
                          → Delete → History), or delete the values under \
                          HKCU\\Software\\Microsoft\\Internet Explorer\\TypedURLs with regedit. \
-                         Looking Glass only reads the registry; it never writes to it."
+                         The button here does the same thing, and keeps a copy of what it \
+                         removed."
                     .into(),
                 count: typed.len() as i64,
             });
@@ -697,8 +782,91 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
 
 /// What to do about a store that holds sensitive data.
 ///
-/// Advice only. Looking Glass never clears a store, changes a setting, or
-/// decrypts anything — every one of these is a place for the reader to go.
+/// Why a finding of this kind matters, in plain terms: what someone can
+/// actually do with what was found, and what it costs you to clear it.
+///
+/// Keyed on the finding's category rather than stored with it, so an old scan
+/// read back from the store gets today's wording.
+pub fn risk_note(category: &str) -> &'static str {
+    if category.starts_with("Settings:") {
+        return "A switch left on here feeds the advertising and personalisation side of \
+                Windows: an identifier apps can read, suggestions built from what you do, and \
+                diagnostics tied back to your account. Turning it off costs you tailored \
+                suggestions and nothing else, and it can be turned back on.";
+    }
+    match category {
+        "Unaccounted site storage" => {
+            "Something embedded in a page you opened left an identifier on this machine, and \
+             nothing here says who it belongs to. That identifier is how the same party \
+             recognises this browser on every other page it appears in, which is how a profile \
+             of your browsing gets assembled across sites that have no relationship with each \
+             other. Because you have no account with them, clearing it signs you out of \
+             nothing."
+        }
+        "Persistent tracking" => {
+            "Local Storage, IndexedDB and service workers are not cookies, and “clear cookies” \
+             does not touch them — so an identifier put there outlives the clean-up most \
+             people think they have done. For a company you recognise the trade is at least \
+             legible: they hold a record of where you have been, and you get to stay signed \
+             in. Clearing one site's storage signs you out of that site only."
+        }
+        "Third-party state" => {
+            "You never opened these domains; embedded content on other pages set them. Each \
+             cookie is a way of recognising this browser again on the next site that embeds \
+             the same content, which is what joins your visits together into one profile. \
+             Deleting them logs you out of nothing, because you were never logged in."
+        }
+        "Cookie lifetime" => {
+            "A cookie that lasts years is what makes you the same person to a site months \
+             later, long after you have forgotten the visit. Short-lived cookies still let you \
+             shop and sign in; the long expiry is for the site's benefit, not yours."
+        }
+        "Cross-site cookies" => {
+            "A SameSite=None cookie is sent even when the request comes from a different site, \
+             which is the mechanism behind cross-site tracking and part of the exposure behind \
+             request-forgery attacks. Partitioned ones are confined to the site you were on \
+             and are fine; the rest can follow you."
+        }
+        "Extension reach" => {
+            "An extension with access to every site can read and change every page you open, \
+             including your mail, your bank and anything you type into a form. That is normal \
+             for some tools and absurd for others; the question is whether this one needs it. \
+             Ownership of a popular extension changes hands, and the new owner inherits that \
+             access without asking you again."
+        }
+        "Sensitive browsing" => {
+            "These are guesses from domain names, so check them before acting. What matters is \
+             that health, finance and similar visits sit in the same history file as \
+             everything else, readable by anything running as you, and are the entries most \
+             worth not keeping."
+        }
+        "Sensitive local data" => {
+            "Saved passwords and cards are encrypted with your Windows account, which means \
+             any program running as you can read them without a prompt — that is the whole \
+             exposure. Form entries and the download list are plain history of what you typed \
+             and fetched, kept indefinitely and pruned by nothing."
+        }
+        "Browsing data outside the browser" => {
+            "Addresses typed into the Windows shell are kept in the registry, not in the \
+             browser, so clearing browser history leaves them untouched and they are easy to \
+             overlook entirely."
+        }
+        "Link tagging" => {
+            "Parameters such as gclid and fbclid identify the click, not the page, so they tie \
+             this visit back to an ad, a campaign and often to you by name. They are also \
+             carried along when you paste a link to someone else."
+        }
+        _ => {
+            "Context rather than a problem: it says how much is here, which is the thing worth \
+             comparing between scans."
+        }
+    }
+}
+
+/// Where to go and what it means. Nothing here is decrypted or read: these are
+/// counts. Two of these stores — remembered form entries and the download
+/// list — also have a button that clears them; passwords, cards and addresses
+/// never do.
 fn store_action(store: &str) -> &'static str {
     match store {
         "saved_passwords" => {
@@ -792,8 +960,9 @@ fn registry_action(key_path: &str) -> &'static str {
         "Nothing to do — this is which browser opens your links, listed so the rest of the \
          report can be read in context."
     } else {
-        "Change it from the matching page in Windows Settings. Looking Glass only reads the \
-         registry; it never writes to it."
+        "Change it from the matching page in Windows Settings. Where this one is a per-user \
+         value the tool can set, the finding has a button that writes it and records the old \
+         value so it can be put back."
     }
 }
 
@@ -889,5 +1058,31 @@ mod tests {
         let items: Vec<String> = (1..=5).map(|i| format!("i{i}")).collect();
         assert_eq!(truncate_list(&items, 5), "i1, i2, i3, i4, i5");
         assert_eq!(truncate_list(&items, 2), "i1, i2, and 3 more");
+    }
+
+    /// Every kind of finding that asks something of the reader explains why.
+    /// The one that is only context keeps the general wording.
+    #[test]
+    fn each_kind_of_finding_says_what_the_risk_is() {
+        let general = risk_note("a category nobody has written about");
+        for category in [
+            "Unaccounted site storage",
+            "Persistent tracking",
+            "Third-party state",
+            "Cookie lifetime",
+            "Cross-site cookies",
+            "Extension reach",
+            "Sensitive browsing",
+            "Sensitive local data",
+            "Browsing data outside the browser",
+            "Link tagging",
+            "Settings: Privacy",
+            "Settings: Telemetry",
+        ] {
+            let note = risk_note(category);
+            assert_ne!(note, general, "{category} has nothing of its own to say");
+            assert!(note.len() > 80, "{category} says too little");
+        }
+        assert_eq!(risk_note("Overview"), general);
     }
 }
