@@ -22,7 +22,15 @@ nothing else, and it never decrypts any of them.
 Windows 10 or 11, and nothing else installed — it finds your browsers itself and
 needs no administrator rights.
 
-**You need**
+**Just want to run it?** Download `lookingglass.exe` from the
+[latest release](https://github.com/mughal/lookingglass/releases/latest). It is
+one file, there is nothing to install, and the release lists its SHA-256 so you
+can check what you downloaded. It is not code-signed, so SmartScreen will object
+the first time; the release says what to do about that. Every release is built
+by GitHub Actions from the tagged commit, with a provenance attestation, so you
+can verify the exe came from the source below.
+
+**To build it yourself, you need**
 
 - [Rust](https://rustup.rs) — edition 2024, so 1.85 or newer. Built and tested
   on 1.100.
@@ -316,6 +324,7 @@ src/
   scan/            history, cookies, storage, extensions, sensitive, registry
   model.rs util.rs
 data/trackers.tsv  the tracker list, editable
+.github/workflows/release.yml  builds and publishes a tagged release
 ```
 
 Everything that writes is in `fix.rs`; nothing under `scan/` has a write path.
