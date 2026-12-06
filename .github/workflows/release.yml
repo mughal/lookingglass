@@ -1,0 +1,89 @@
+# Build the Windows binary on GitHub's own runner and publish it as a release.
+#
+# Nothing here uploads a file built on a developer's machine: push a tag and
+# GitHub compiles the tagged commit itself, so the exe people download and the
+# source they can read are provably the same thing.
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  # Lets you try the whole thing from the Actions tab before tagging anything.
+  workflow_dispatch:
+
+permissions:
+  contents: write      # create the release and upload to it
+  id-token: write      # sign the provenance attestation
+  attestations: write  # record it
+
+jobs:
+  windows:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # The runner image ships Rust, but this project needs edition 2024, so
+      # make sure stable is current rather than whatever the image froze.
+      - name: Rust
+        run: |
+          rustup update stable
+          rustup default stable
+          rustc --version
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # The checksum is what someone compares against before running it:
+      #   Get-FileHash .\lookingglass.exe
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $exe = "target/release/lookingglass.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  lookingglass.exe" | Out-File -Encoding ascii lookingglass.exe.sha256
+          Get-Content lookingglass.exe.sha256
+
+      # Free for public repositories. Records which workflow, which commit and
+      # which runner produced this exact file, verifiable with
+      #   gh attestation verify lookingglass.exe -R mughal/lookingglass
+      # Kept non-blocking: a release should not be lost to a version drift in
+      # the action. It can move to actions/attest when this one is retired.
+      - name: Attest the build
+        uses: actions/attest-build-provenance@v2
+        continue-on-error: true
+        with:
+          subject-path: target/release/lookingglass.exe
+
+      - name: Release notes
+        shell: pwsh
+        run: |
+          $sha = (Get-Content lookingglass.exe.sha256).Split(" ")[0]
+          $notes = Get-Content .github/release-notes.md -Raw
+          $notes = $notes.Replace("__SHA256__", $sha).Replace("__REPO__", $env:GITHUB_REPOSITORY)
+          $notes | Out-File -Encoding utf8 notes.md
+
+      # A tag publishes. A manual run just leaves the exe on the run page, so
+      # the whole thing can be tried without creating a release.
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME --title "Looking Glass $env:GITHUB_REF_NAME" --notes-file notes.md --generate-notes target/release/lookingglass.exe lookingglass.exe.sha256
+
+      - name: Keep the build on the run page
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lookingglass-windows
+          path: |
+            target/release/lookingglass.exe
+            lookingglass.exe.sha256
