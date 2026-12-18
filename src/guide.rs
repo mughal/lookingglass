@@ -51,6 +51,16 @@ pub fn resolve(
 ) -> rusqlite::Result<Vec<Target>> {
     let mut key = subject;
     let source = match category {
+        "Persistent tracking" | "Unaccounted site storage" if !subject.is_empty() => {
+            "SELECT s.profile_id FROM storage_origins s JOIN domains d ON d.id=s.domain_id
+                WHERE s.run_id=?1 AND d.host=?2 UNION SELECT c.profile_id FROM cookies c
+                JOIN domains d ON d.id=c.domain_id WHERE c.run_id=?1 AND d.host=?2"
+        }
+        "Third-party state" => {
+            "SELECT c.profile_id FROM cookies c WHERE c.run_id=?1
+            AND NOT EXISTS (SELECT 1 FROM domain_activity a WHERE a.run_id=?1
+                AND a.domain_id=c.domain_id AND a.visit_count>0)"
+        }
         "Sensitive local data" => {
             "SELECT profile_id FROM data_stores WHERE run_id=?1 AND store=?2 AND item_count>0"
         }

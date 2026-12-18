@@ -512,10 +512,10 @@ pub fn findings(conn: &Connection, run_id: i64) -> Result<Vec<FindingView>> {
                 fix: r.get(7)?,
                 handled: false,
             };
-            if !f.action.is_empty() && f.fix.is_empty() {
+            if !f.action.is_empty() {
                 f.targets = match snapshot {
-                    Some(json) => crate::guide::decode(&json),
-                    None => crate::guide::resolve(conn, run_id, &f.category, &f.subject, &f.detail).unwrap_or_default(),
+                    Some(json) if json != "[]" => crate::guide::decode(&json),
+                    _ => crate::guide::resolve(conn, run_id, &f.category, &f.subject, &f.detail).unwrap_or_default(),
                 };
             }
             Ok(f)

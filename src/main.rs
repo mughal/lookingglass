@@ -16,6 +16,7 @@ mod db;
 mod finding_card;
 mod fix;
 mod gui;
+mod launch;
 mod guide;
 mod model;
 mod profiles;

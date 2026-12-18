@@ -1,11 +1,11 @@
-## What's new in v0.3.0
+## What's new in v0.4.0
 
-- Read findings as cards in Overview and Findings. Choose Regular, Large or Extra large text and expand **Why this matters** for context.
-- Choose **Manual steps** to see affected browser profiles. Search by profile name and expand a numbered guide for the browser and profile you want to check.
-- Verify the profile folder before making changes. Windows settings and browser policies have separate instructions.
-- Preview supported fixes before confirming. The preview uses your chosen text size.
+- Click any of the nine dashboard totals to inspect the records behind it. For example, **Cross-site cookies** opens Cookies with the matching filter selected.
+- Select a finding count, sensitive data row or completed change to review its details.
+- Use the shortcut beside an affected profile to open its browser settings. Looking Glass checks the profile before launching. Windows settings and browser policies have separate shortcuts.
+- Chrome, Edge and other Chromium browsers may block direct navigation. **Open + copy address** replaces the clipboard with the settings address. If the page does not open, check the profile, then press Ctrl+L, Ctrl+V and Enter. Use **Copy address** for Tor Browser or a custom installation.
 
-Run a fresh scan after upgrading if an older finding cannot identify the affected profile.
+Close the browser before applying a fix that needs its files.
 
 **Windows 10 or 11, 64-bit. No installer, no admin rights.** Download
 `lookingglass.exe`, put it anywhere, and run it. To remove it, delete the exe

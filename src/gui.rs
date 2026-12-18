@@ -129,6 +129,8 @@ struct App {
     purge_request: Option<i64>,
     trackers_only: bool,
     unvisited_only: bool,
+    visited_only: bool,
+    cross_site_only: bool,
     /// Navigation pane shown as icons only, like a collapsed Explorer pane.
     nav_collapsed: bool,
     /// Whether the folder of past scans is open in the navigation pane.
@@ -252,6 +254,8 @@ impl App {
             purge_request: None,
             trackers_only: false,
             unvisited_only: false,
+            visited_only: false,
+            cross_site_only: false,
             nav_collapsed: false,
             nav_scans_open: true,
             status: String::new(),
@@ -1056,6 +1060,7 @@ impl App {
             .count();
         let mut scan = false;
         let mut wanted: Option<crate::fix::Fix> = None;
+        let mut dashboard = None;
         let mut show_fixed = false;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1066,15 +1071,20 @@ impl App {
                 ui.add_space(8.0);
                 ui.label("Check the browser profiles on this Windows account and selected Windows registry settings. Results stay on this computer.");
                 ui.add_space(16.0);
-                for (title, detail) in [
-                    ("1   See what’s stored", "Find cookies, site data and extensions. Saved passwords and cards are counted only."),
-                    ("2   Review privacy concerns", "See why an item was flagged and decide whether you recognise it."),
-                    ("3   Choose what to change", "Preview supported changes before confirming. Look under Fixed for undo options.")
+                for (title, detail, more) in [
+                    ("1   See what’s stored", "Find cookies, site data and extensions. Saved passwords and cards are counted only.", "Use Scan options to choose which types of data to check. Full page URLs are optional."),
+                    ("2   Review privacy concerns", "See why an item was flagged and decide whether you recognise it.", "After scanning, choose High priority or search Findings by profile name."),
+                    ("3   Choose what to change", "Preview supported changes before confirming. Look under Fixed for undo options.", "Use Manual steps for browser instructions or Guided fixes to preview changes here.")
                 ] {
                     egui::Frame::group(ui.style()).inner_margin(14).corner_radius(9).show(ui,|ui|{
                         ui.set_width(ui.available_width());
-                        ui.strong(title);
-                        ui.label(detail);
+                        let id = ui.make_persistent_id(title);
+                        let mut expanded = ui.data(|d|d.get_temp::<bool>(id)).unwrap_or(false);
+                        if ui.add(egui::Button::new(format!("{title}   {}\n{detail}",if expanded {"−"} else {"+"})).min_size(egui::vec2(ui.available_width(),50.0)).wrap()).clicked() {
+                            expanded = !expanded;
+                            ui.data_mut(|d|d.insert_temp(id,expanded));
+                        }
+                        if expanded {ui.label(more); }
                     });
                     ui.add_space(6.0);
                 }
@@ -1084,20 +1094,27 @@ impl App {
                 return;
             }
 
-            ui.label(
+            if ui.link(
                 egui::RichText::new(format!(
                     "Scan {} · {} · {} profile(s)",
                     d.info.id,
                     fmt_ts(d.info.started_at),
                     d.info.profiles_scanned
-                ))
-                .weak(),
-            );
+                )),
+            ).clicked() {self.tab=Tab::Profiles;}
             ui.add_space(10.0);
 
             egui::Frame::group(ui.style()).inner_margin(14).corner_radius(10).show(ui, |ui|{
                 ui.set_width(ui.available_width());
-                ui.heading(format!("{open} open findings   ·   {high} high priority"));
+                ui.horizontal_wrapped(|ui| {
+                    for (value,label,mode) in [(open,"open findings",Review::Open),(high,"high priority",Review::High)] {
+                        if stat_card(ui,&value.to_string(),label) {
+                            self.review=mode;
+                            self.filter.clear();
+                            self.tab=Tab::Findings;
+                        }
+                    }
+                });
                 ui.label("These are clues to review. A flag alone cannot tell you whether a site misused your data.");
                 if d.info.profiles_scanned == 0 { ui.strong("No browser profiles were scanned."); }
                 if !d.warnings.is_empty() && ui.link(format!("View {} scan warnings in Profiles",d.warnings.len())).clicked(){self.tab=Tab::Profiles;}
@@ -1111,16 +1128,16 @@ impl App {
             ui.add_space(14.0);
             ui.strong("What this scan recorded");
             ui.add_space(6.0);
-            let cards: Vec<(String, &str)> = vec![
-                (d.domains.len().to_string(), "domains seen"),
-                (trackers.to_string(), "tracker domains"),
-                (unvisited.to_string(), "no visits recorded"),
-                (d.cookies.len().to_string(), "cookies"),
-                (cross_site.to_string(), "cross-site cookies"),
-                (fmt_bytes(storage_total.max(0) as u64), "site storage"),
-                (visits.to_string(), "page visits"),
-                (d.extensions.len().to_string(), "extensions"),
-                (d.registry.len().to_string(), "registry settings"),
+            let cards: Vec<(String, &str, Dashboard)> = vec![
+                (d.domains.len().to_string(), "domains seen", Dashboard::Domains),
+                (trackers.to_string(), "tracker domains", Dashboard::Trackers),
+                (unvisited.to_string(), "no visits recorded", Dashboard::Unvisited),
+                (d.cookies.len().to_string(), "cookies", Dashboard::Cookies),
+                (cross_site.to_string(), "cross-site cookies", Dashboard::CrossSite),
+                (fmt_bytes(storage_total.max(0) as u64), "site storage", Dashboard::Storage),
+                (visits.to_string(), "page visits", Dashboard::Visits),
+                (d.extensions.len().to_string(), "extensions", Dashboard::Extensions),
+                (d.registry.len().to_string(), "registry settings", Dashboard::Registry),
             ];
 
             // Fixed-width cards, as many per row as the window can hold.
@@ -1134,8 +1151,8 @@ impl App {
                 .num_columns(columns)
                 .spacing([12.0, 12.0])
                 .show(ui, |ui| {
-                    for (i, (value, label)) in cards.iter().enumerate() {
-                        stat_card(ui, value, label);
+                    for (i, (value, label, destination)) in cards.iter().enumerate() {
+                        if stat_card(ui, value, label) { dashboard=Some(*destination); }
                         if (i + 1) % columns == 0 {
                             ui.end_row();
                         }
@@ -1169,15 +1186,9 @@ impl App {
                     .filter(|f| f.undone_at.is_none())
                     .count();
                 ui.add_space(18.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("{live} change(s) already made"))
-                            .strong(),
-                    );
-                    if ui.button("See what was changed").clicked() {
-                        show_fixed = true;
-                    }
-                });
+                if ui.button(format!("{live} changes already made · View Fixed")).clicked() {
+                    show_fixed = true;
+                }
                 ui.label(
                     egui::RichText::new(
                         "They are listed under Fixed, each with a way back where there is \
@@ -1202,17 +1213,13 @@ impl App {
                 );
                 ui.add_space(4.0);
                 for s in &d.data_stores {
-                    ui.horizontal_top(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{}", s.item_count))
-                                .strong()
-                                .size(16.0),
-                        );
-                        ui.vertical(|ui| {
-                            ui.label(format!("{} — {}", s.store.replace('_', " "), s.profile));
-                            ui.label(egui::RichText::new(&s.note).weak().small());
-                        });
-                    });
+                    let caption = format!("{}  {}  ·  {}", s.item_count, s.store.replace('_', " "), s.profile);
+                    if ui.add(egui::Button::new(egui::RichText::new(caption).size(16.0))
+                        .min_size(egui::vec2(ui.available_width(),36.0))).on_hover_text(&s.note).clicked() {
+                        self.filter=s.store.clone();
+                        self.review=Review::All;
+                        self.tab=Tab::Findings;
+                    }
                     ui.add_space(4.0);
                 }
             }
@@ -1230,12 +1237,34 @@ impl App {
         if let Some(fix) = wanted {
             self.ask_to_fix(fix);
         }
+        if let Some(dest) = dashboard {
+            self.open_dashboard(dest);
+        }
         if scan {
             self.start_scan();
         }
         if show_fixed {
             self.tab = Tab::Fixed;
         }
+    }
+
+    fn open_dashboard(&mut self, dest: Dashboard) {
+        use Dashboard::*;
+        self.filter.clear();
+        self.trackers_only = dest == Trackers;
+        self.unvisited_only = dest == Unvisited;
+        self.visited_only = dest == Visits;
+        self.cross_site_only = dest == CrossSite;
+        self.registry_attention = false;
+        self.detail_host = None;
+        self.detail_urls.clear();
+        self.tab = match dest {
+            Domains | Trackers | Unvisited | Visits => Tab::Domains,
+            Cookies | CrossSite => Tab::Cookies,
+            Storage => Tab::Storage,
+            Extensions => Tab::Extensions,
+            Registry => Tab::Registry,
+        };
     }
 
     fn ui_findings(&mut self, ui: &mut egui::Ui) {
@@ -1601,13 +1630,25 @@ impl App {
                     || d.owner.to_lowercase().contains(&needle))
                     && (!self.trackers_only || d.is_tracker())
                     && (!self.unvisited_only || d.is_third_party_only())
+                    && (!self.visited_only || d.visits > 0)
             })
             .collect();
 
         let keep_urls = self.data.url_count > 0;
         ui.horizontal_wrapped(|ui| {
             ui.toggle_value(&mut self.trackers_only, "Trackers only");
-            ui.toggle_value(&mut self.unvisited_only, "Never visited");
+            if ui
+                .toggle_value(&mut self.unvisited_only, "No visits recorded")
+                .clicked()
+            {
+                self.visited_only = false;
+            }
+            if ui
+                .toggle_value(&mut self.visited_only, "Visited only")
+                .clicked()
+            {
+                self.unvisited_only = false;
+            }
             ui.label(
                 egui::RichText::new(if rows.len() == total {
                     format!("{total} domains")
@@ -1770,13 +1811,15 @@ impl App {
             .cookies
             .iter()
             .filter(|c| {
-                needle.is_empty()
-                    || c.host.contains(&needle)
-                    || c.name.to_lowercase().contains(&needle)
+                (!self.cross_site_only || c.samesite == "None")
+                    && (needle.is_empty()
+                        || c.host.contains(&needle)
+                        || c.name.to_lowercase().contains(&needle))
             })
             .collect();
 
         ui.horizontal_wrapped(|ui| {
+            ui.toggle_value(&mut self.cross_site_only, "Cross-site only");
             ui.label(
                 egui::RichText::new(if rows.len() == total {
                     format!("{total} cookies")
@@ -2413,23 +2456,37 @@ impl App {
     }
 }
 
-fn stat_card(ui: &mut egui::Ui, value: &str, label: &str) {
-    egui::Frame::group(ui.style())
-        .corner_radius(8)
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_width(146.0);
-            ui.vertical(|ui| {
-                ui.add(
-                    egui::Label::new(egui::RichText::new(value).size(23.0).strong())
-                        .wrap_mode(egui::TextWrapMode::Extend),
-                );
-                ui.add(
-                    egui::Label::new(egui::RichText::new(label).weak().small())
-                        .wrap_mode(egui::TextWrapMode::Extend),
-                );
-            });
-        });
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dashboard {
+    Domains,
+    Trackers,
+    Unvisited,
+    Cookies,
+    CrossSite,
+    Storage,
+    Visits,
+    Extensions,
+    Registry,
+}
+
+fn stat_card(ui: &mut egui::Ui, value: &str, label: &str) -> bool {
+    let mut job = egui::text::LayoutJob::default();
+    let color = ui.visuals().text_color();
+    for (line, size) in [(format!("{value}\n"), 23.0), (label.to_owned(), 14.0)] {
+        job.append(
+            &line,
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(size),
+                color,
+                ..Default::default()
+            },
+        );
+    }
+    ui.add_sized([170.0, 68.0], egui::Button::new(job).corner_radius(9))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("View {label}"))
+        .clicked()
 }
 
 /// One row of the navigation pane.
@@ -2657,6 +2714,32 @@ mod review_tests {
             assert!(!mode.matches(&item, ""));
         }
         assert!(Review::All.matches(&item, "privacy"));
+    }
+
+    #[test]
+    fn dashboard_routes_clear_unrelated_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().join("db"), dir.path().join("window"));
+        app.filter = "previous query".into();
+        app.registry_attention = true;
+        for (dest, tab) in [
+            (Dashboard::Trackers, Tab::Domains),
+            (Dashboard::Visits, Tab::Domains),
+            (Dashboard::Unvisited, Tab::Domains),
+            (Dashboard::Domains, Tab::Domains),
+            (Dashboard::CrossSite, Tab::Cookies),
+            (Dashboard::Cookies, Tab::Cookies),
+            (Dashboard::Storage, Tab::Storage),
+            (Dashboard::Extensions, Tab::Extensions),
+            (Dashboard::Registry, Tab::Registry),
+        ] {
+            app.open_dashboard(dest);
+            assert!(app.tab == tab && app.filter.is_empty() && !app.registry_attention);
+            assert_eq!(app.trackers_only, dest == Dashboard::Trackers);
+            assert_eq!(app.visited_only, dest == Dashboard::Visits);
+            assert_eq!(app.unvisited_only, dest == Dashboard::Unvisited);
+            assert_eq!(app.cross_site_only, dest == Dashboard::CrossSite);
+        }
     }
 
     #[test]

@@ -570,7 +570,7 @@ impl Store {
             for f in findings {
                 let targets = if f.category == "Link tagging" && !tagged.is_empty() {
                     crate::guide::encode(tagged)
-                } else if f.fix.is_none() && !f.action.is_empty() {
+                } else if !f.action.is_empty() {
                     crate::guide::encode(&crate::guide::resolve(
                         &tx, run_id, &f.category, f.subject.as_deref().unwrap_or_default(), &f.detail,
                     )?)

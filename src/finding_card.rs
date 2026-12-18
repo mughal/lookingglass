@@ -112,6 +112,7 @@ pub fn show(
             } else if manual {
                 if f.category.starts_with("Settings: ") {
                     ui.strong("Windows setting or browser policy · applies beyond one profile");
+                    crate::launch::buttons(ui, f, None);
                     egui::CollapsingHeader::new(RichText::new("Step-by-step guide").size(size))
                         .id_salt("system").show(ui, |ui| numbered(ui,system_steps(f),color));
                 } else if f.targets.is_empty() {
@@ -121,6 +122,7 @@ pub fn show(
                     for target in &f.targets {
                         ui.add_space(5.0);
                         ui.add(egui::Label::new(RichText::new(target.label()).size(size).strong()).wrap());
+                        crate::launch::buttons(ui, f, Some(target));
                         egui::CollapsingHeader::new(RichText::new("Step-by-step guide").size(size))
                             .id_salt(("profile", &target.key))
                             .show(ui, |ui| numbered(ui,target.steps(&f.category, &f.subject),color));
@@ -128,6 +130,13 @@ pub fn show(
                 }
             } else {
                 ui.label("For information only. No action needed.");
+            }
+            if !manual {
+                crate::launch::buttons(ui, f, None);
+                for target in &f.targets {
+                    ui.add(egui::Label::new(RichText::new(target.label()).strong()).wrap());
+                    crate::launch::buttons(ui, f, Some(target));
+                }
             }
             egui::CollapsingHeader::new(RichText::new("Why this matters").size(size))
                 .id_salt("risk")

@@ -143,6 +143,19 @@ for a profile by name. Windows settings and browser policies have separate
 instructions. Older scans may require a rescan to identify profiles. Settings names
 can vary by browser and version.
 
+Click any Overview total to inspect the matching records. For example,
+**Cross-site cookies** opens Cookies with its cross-site filter selected.
+Selecting a sensitive store opens its finding, which may cover several profiles.
+
+Use the shortcut beside an affected profile to request its browser settings.
+Looking Glass checks the current profile list first. For Chromium browsers,
+**Open + copy address** also replaces the clipboard with the internal settings
+address. If only a window opens, check the profile, then press Ctrl+L, Ctrl+V
+and Enter. **Copy address** also works for custom installations and Tor Browser.
+Windows settings and policy shortcuts apply outside individual profiles.
+Opening a browser can resume sync or restore tabs. Close it before using a fix
+that needs its files.
+
 The window remembers where you left it, and will not reopen off-screen if the
 monitor it was on is gone.
 
