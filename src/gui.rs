@@ -68,6 +68,7 @@ enum Review {
     Open,
     High,
     Guided,
+    Manual,
     All,
 }
 
@@ -77,10 +78,16 @@ impl Review {
             Self::All => true,
             Self::Open => !f.handled,
             Self::High => !f.handled && f.severity == "high",
+            Self::Manual => {
+                !f.handled && !f.action.is_empty() && crate::fix::Fix::parse(&f.fix).is_none()
+            }
             Self::Guided => !f.handled && crate::fix::Fix::parse(&f.fix).is_some(),
         };
         included
             && (query.is_empty()
+                || f.targets.iter().any(|t| {
+                    t.key.to_lowercase().contains(query) || t.name.to_lowercase().contains(query)
+                })
                 || [&f.title, &f.category, &f.detail, &f.subject, &f.action]
                     .iter()
                     .any(|text| text.to_lowercase().contains(query)))
@@ -144,8 +151,7 @@ struct App {
     pending: Option<Pending>,
     /// What the last change did, shown until it is dismissed.
     done: Option<Done>,
-    /// A finding the person asked to have explained.
-    explaining: Option<views::FindingView>,
+    reading_size: f32,
     /// What is waiting to be deleted, once it is confirmed.
     confirm_delete: Option<DeleteWhat>,
     /// Fixes already carried out, newest first.
@@ -259,7 +265,7 @@ impl App {
             search_run: None,
             pending: None,
             done: None,
-            explaining: None,
+            reading_size: 17.0,
             confirm_delete: None,
             applied: Vec::new(),
         };
@@ -549,7 +555,6 @@ impl eframe::App for App {
 
         self.ui_fix_dialog(ui.ctx());
         self.ui_done_dialog(ui.ctx());
-        self.ui_explain_dialog(ui.ctx());
         self.ui_delete_dialog(ui.ctx());
         if let Some(run) = self.purge_request {
             egui::Modal::new(egui::Id::unique("remove-pages")).show(ui.ctx(), |ui| {
@@ -593,34 +598,38 @@ impl App {
         let mut close = false;
         let mut go = false;
 
-        egui::Window::new("Make this change")
+        egui::Window::new("Preview change")
+            .default_width(560.0)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.set_max_width(560.0);
-                ui.label(egui::RichText::new(&p.title).strong().size(15.0));
-                ui.add_space(8.0);
-
-                for line in &p.lines {
-                    ui.label(line);
-                }
-                if !p.kept.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new("Left alone").weak().small());
-                    for line in &p.kept {
-                        ui.label(egui::RichText::new(line).weak().small());
-                    }
-                }
-                if !p.blocked.is_empty() {
-                    ui.add_space(8.0);
-                    for line in &p.blocked {
-                        ui.label(egui::RichText::new(line).color(severity_color(ui, "high")));
-                    }
-                }
+                crate::finding_card::reading_style(ui, self.reading_size);
+                egui::ScrollArea::vertical()
+                    .max_height(ctx.content_rect().height() * 0.55)
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(&p.title)
+                                .strong()
+                                .size(self.reading_size + 4.0),
+                        );
+                        for line in &p.lines {
+                            ui.label(line);
+                        }
+                        if !p.kept.is_empty() {
+                            ui.strong("Left alone");
+                            for line in &p.kept {
+                                ui.label(line);
+                            }
+                        }
+                        for line in &p.blocked {
+                            ui.label(egui::RichText::new(line).color(severity_color(ui, "high")));
+                        }
+                    });
 
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let ready = p.blocked.is_empty();
                     if ui
                         .add_enabled(ready, egui::Button::new("Make the change"))
@@ -633,15 +642,11 @@ impl App {
                         close = true;
                     }
                     if ready {
-                        ui.label(
-                            egui::RichText::new(if p.undoable {
-                                "This can be undone from the Overview."
-                            } else {
-                                "This cannot be undone."
-                            })
-                            .weak()
-                            .small(),
-                        );
+                        ui.label(egui::RichText::new(if p.undoable {
+                            "You can undo this under Fixed."
+                        } else {
+                            "This cannot be undone."
+                        }));
                     }
                 });
             });
@@ -1051,7 +1056,6 @@ impl App {
             .count();
         let mut scan = false;
         let mut wanted: Option<crate::fix::Fix> = None;
-        let mut explain: Option<views::FindingView> = None;
         let mut show_fixed = false;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1145,58 +1149,16 @@ impl App {
             if !todo.is_empty() {
                 ui.add_space(20.0);
                 ui.heading("What to do");
-                ui.label(
-                    egui::RichText::new(
-                        "Click a step to see what the risk actually is. Where the tool can \
-                         carry one out, the button says what it would change and asks first.",
-                    )
-                    .weak()
-                    .small(),
-                );
-                ui.add_space(6.0);
+                crate::finding_card::text_size(ui, &mut self.reading_size);
+                ui.add_space(10.0);
                 for (i, f) in todo.iter().enumerate() {
                     let color = severity_color(ui, &f.severity);
-                    ui.horizontal_top(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{}.", i + 1))
-                                .color(color)
-                                .strong(),
-                        );
-                        ui.vertical(|ui| {
-                            if ui
-                                .add(
-                                    egui::Label::new(egui::RichText::new(&f.title).strong())
-                                        .sense(egui::Sense::click()),
-                                )
-                                .on_hover_text("What the risk is, and what to do about it")
-                                .clicked()
-                            {
-                                explain = Some((*f).clone());
-                            }
-                            ui.label(&f.action);
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .small_button("\u{2139} Why this matters")
-                                    .clicked()
-                                {
-                                    explain = Some((*f).clone());
-                                }
-                                if let Some(fix) = crate::fix::Fix::parse(&f.fix) {
-                                    if ui
-                                        .button(fix.button_label())
-                                        .on_hover_text(
-                                            "Shows what would change and asks before doing it",
-                                        )
-                                        .clicked()
-                                    {
-                                        wanted = Some(fix);
-                                    }
-                                }
-                            });
-                        });
-                    });
-                    ui.add_space(8.0);
+                    let id = (self.run_id, i, &f.title, &f.subject);
+                    if let Some(fix) = ui.push_id(id, |ui| {
+                        crate::finding_card::show(ui, f, self.reading_size, color)
+                    }).inner {
+                        wanted = Some(fix);
+                    }
                 }
             }
 
@@ -1268,9 +1230,6 @@ impl App {
         if let Some(fix) = wanted {
             self.ask_to_fix(fix);
         }
-        if let Some(f) = explain {
-            self.explaining = Some(f);
-        }
         if scan {
             self.start_scan();
         }
@@ -1281,106 +1240,61 @@ impl App {
 
     fn ui_findings(&mut self, ui: &mut egui::Ui) {
         let mut wanted: Option<crate::fix::Fix> = None;
-        let mut explain: Option<views::FindingView> = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Review findings");
-            ui.label("Start with items you don’t recognise. Guided fixes show a preview before you decide.");
-            ui.horizontal_wrapped(|ui|{
-                for (mode,label) in [(Review::Open,"Open"),(Review::High,"High priority"),(Review::Guided,"Guided fixes"),(Review::All,"All including fixed")] {
-                    ui.selectable_value(&mut self.review, mode,label);
+            ui.label(egui::RichText::new("Review findings").size(26.0).strong());
+            crate::finding_card::text_size(ui, &mut self.reading_size);
+            crate::finding_card::reading_style(ui, self.reading_size);
+            ui.horizontal_wrapped(|ui| {
+                for (mode, label) in [
+                    (Review::Open, "Open"),
+                    (Review::High, "High priority"),
+                    (Review::Guided, "Guided fixes"),
+                    (Review::Manual, "Manual steps"),
+                    (Review::All, "All including fixed"),
+                ] {
+                    ui.selectable_value(&mut self.review, mode, label);
                 }
             });
             let query = self.filter.trim().to_lowercase();
-            let rows: Vec<_> = self.data.findings.iter().filter(|f|self.review.matches(f,&query)).collect();
-            if rows.is_empty() {
-                ui.label(if self.run_id.is_none() {"Choose Scan now to check your browsers."} else if self.data.findings.is_empty() {"No findings recorded. Check Profiles for scan warnings."} else {"No findings match this view."});
-                if !self.data.findings.is_empty() && ui.button("Show all findings").clicked(){ self.filter.clear();self.review=Review::All; }
-                return;
-            }
-            ui.add_space(8.0);
-            // Inside a horizontal layout a column has no width of its own, so
-            // the text would run off the edge instead of wrapping. Measure
-            // first, and hand the column what is left after the badge.
-            let text_width = (ui.available_width() - 86.0).max(260.0);
-
-            for f in rows {
+            let rows = self
+                .data
+                .findings
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| self.review.matches(f, &query));
+            ui.add_space(10.0);
+            let mut any = false;
+            for (i, f) in rows {
+                any = true;
                 let color = severity_color(ui, &f.severity);
-                ui.horizontal_top(|ui| {
-                    ui.label(
-                        egui::RichText::new(f.severity.to_uppercase())
-                            .color(color)
-                            .strong()
-                            .small(),
-                    );
-                    ui.vertical(|ui| {
-                        ui.set_max_width(text_width);
-                        ui.label(egui::RichText::new(&f.category).weak().small());
-                        if ui
-                            .add(
-                                egui::Label::new(egui::RichText::new(&f.title).strong())
-                                    .sense(egui::Sense::click()),
-                            )
-                            .on_hover_text("What the risk is, and what to do about it")
-                            .clicked()
-                        {
-                            explain = Some(f.clone());
-                        }
-                        ui.label(egui::RichText::new(&f.detail).weak());
-                        if !f.action.is_empty() {
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                ui.label(
-                                    egui::RichText::new("\u{1F4A1} What to do")
-                                        .color(color)
-                                        .strong()
-                                        .small(),
-                                );
-                                ui.label(egui::RichText::new(&f.action).small());
-                            });
-                        }
-                        ui.add_space(5.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.small_button("\u{2139} Why this matters").clicked() {
-                                explain = Some(f.clone());
-                            }
-                            if f.handled {
-                                // The figures are the scan's, so this finding is
-                                // still here; the work, though, is done.
-                                ui.label(
-                                    egui::RichText::new("\u{2714} Done since this scan")
-                                        .color(severity_color(ui, "ok"))
-                                        .small(),
-                                )
-                                .on_hover_text(
-                                    "This tool carried this one out. It is listed under Fixed, \
-                                     and the next scan will not report it.",
-                                );
-                            } else if let Some(fix) = crate::fix::Fix::parse(&f.fix) {
-                                if ui
-                                    .button(fix.button_label())
-                                    .on_hover_text(
-                                        "Shows what would change and asks before doing it",
-                                    )
-                                    .clicked()
-                                {
-                                    wanted = Some(fix);
-                                }
-                            }
-                        });
-                    });
+                let id = (self.run_id, i, &f.title, &f.subject);
+                if let Some(fix) = ui
+                    .push_id(id, |ui| {
+                        crate::finding_card::show(ui, f, self.reading_size, color)
+                    })
+                    .inner
+                {
+                    wanted = Some(fix);
+                }
+            }
+            if !any {
+                ui.label(if self.run_id.is_none() {
+                    "Choose Scan now to check your browsers."
+                } else if self.data.findings.is_empty() {
+                    "No findings recorded. Check Profiles for scan warnings."
+                } else {
+                    "No findings match this view."
                 });
-                ui.add_space(10.0);
-                ui.separator();
+                if !self.data.findings.is_empty() && ui.button("Show all findings").clicked() {
+                    self.filter.clear();
+                    self.review = Review::All;
+                }
             }
         });
 
         if let Some(fix) = wanted {
             self.ask_to_fix(fix);
-        }
-        if let Some(f) = explain {
-            self.explaining = Some(f);
         }
     }
 
@@ -2408,99 +2322,6 @@ impl App {
         }
     }
 
-    /// A finding in full: what was found, what someone can do with it, and what
-    /// to do about it. Reached by clicking the finding anywhere it is listed.
-    fn ui_explain_dialog(&mut self, ctx: &egui::Context) {
-        let Some(f) = &self.explaining else { return };
-        let f = f.clone();
-        let mut close = false;
-        let mut wanted: Option<crate::fix::Fix> = None;
-
-        egui::Window::new("What this means")
-            .collapsible(false)
-            .resizable(true)
-            .default_width(600.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_max_width(640.0);
-                let color = severity_color(ui, &f.severity);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(f.severity.to_uppercase())
-                            .color(color)
-                            .strong()
-                            .small(),
-                    );
-                    ui.label(egui::RichText::new(&f.category).weak().small());
-                });
-                ui.label(egui::RichText::new(&f.title).strong().size(16.0));
-                ui.add_space(10.0);
-
-                egui::ScrollArea::vertical()
-                    .max_height(420.0)
-                    .show(ui, |ui| {
-                        if !f.detail.is_empty() {
-                            ui.label(egui::RichText::new("What was found").strong().small());
-                            ui.label(&f.detail);
-                            ui.add_space(10.0);
-                        }
-                        ui.label(
-                            egui::RichText::new("Why it matters")
-                                .color(color)
-                                .strong()
-                                .small(),
-                        );
-                        ui.label(crate::analysis::risk_note(&f.category));
-                        if !f.action.is_empty() {
-                            ui.add_space(10.0);
-                            ui.label(egui::RichText::new("What to do").strong().small());
-                            ui.label(&f.action);
-                        }
-                    });
-
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Close").clicked() {
-                        close = true;
-                    }
-                    if f.handled {
-                        ui.label(
-                            egui::RichText::new(
-                                "\u{2714} Already done \u{2014} it is listed under Fixed.",
-                            )
-                            .color(severity_color(ui, "ok")),
-                        );
-                    } else if let Some(fix) = crate::fix::Fix::parse(&f.fix) {
-                        if ui
-                            .button(fix.button_label())
-                            .on_hover_text("Shows what would change and asks before doing it")
-                            .clicked()
-                        {
-                            wanted = Some(fix);
-                            close = true;
-                        }
-                    } else {
-                        ui.label(
-                            egui::RichText::new(
-                                "No button for this one: it is a setting to change, or it \
-                                 covers several sites at once. Saved passwords, cards and \
-                                 extensions are never touched.",
-                            )
-                            .weak()
-                            .small(),
-                        );
-                    }
-                });
-            });
-
-        if close {
-            self.explaining = None;
-        }
-        if let Some(fix) = wanted {
-            self.ask_to_fix(fix);
-        }
-    }
-
     /// Everything this tool has changed, apart from what any scan found. Kept
     /// separate so a finding that has been dealt with is not read twice.
     fn ui_fixed(&mut self, ui: &mut egui::Ui) {
@@ -2808,6 +2629,7 @@ mod review_tests {
     #[test]
     fn review_filters_respect_search_priority_and_completed_changes() {
         let mut item = views::FindingView {
+            targets: vec![],
             severity: "medium".into(),
             category: "Privacy".into(),
             title: "Saved forms".into(),
@@ -2822,12 +2644,16 @@ mod review_tests {
         assert!(!Review::Open.matches(&item, "cookie"));
         assert!(!Review::High.matches(&item, ""));
         assert!(!Review::Guided.matches(&item, ""));
+        assert!(!Review::Manual.matches(&item, ""));
+        item.action = "Review the saved entries".into();
+        assert!(Review::Manual.matches(&item, "forms"));
         item.fix = crate::fix::Fix::Autofill.to_json();
+        assert!(!Review::Manual.matches(&item, ""));
         item.severity = "high".into();
         assert!(Review::Guided.matches(&item, "forms"));
         assert!(Review::High.matches(&item, ""));
         item.handled = true;
-        for mode in [Review::Open, Review::High, Review::Guided] {
+        for mode in [Review::Open, Review::High, Review::Guided, Review::Manual] {
             assert!(!mode.matches(&item, ""));
         }
         assert!(Review::All.matches(&item, "privacy"));

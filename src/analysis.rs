@@ -216,7 +216,7 @@ const DAY_MS: i64 = 86_400_000;
 /// The findings list, most serious first.
 pub fn findings(store: &Store, run_id: i64, tagged: Option<(i64,i64)>) -> Result<Vec<Finding>> {
     let conn = &store.conn;
-    let now = crate::util::now_ms();
+    let now: i64 = conn.query_row("SELECT started_at FROM scan_runs WHERE id=?1", [run_id], |r| r.get(0))?;
     let mut out: Vec<Finding> = Vec::new();
 
     // 1. Trackers holding persistent site storage. This is the headline finding:

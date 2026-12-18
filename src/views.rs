@@ -96,6 +96,7 @@ pub struct RegistryView {
 
 #[derive(Debug, Clone)]
 pub struct FindingView {
+    pub targets: Vec<crate::guide::Target>,
     pub severity: String,
     pub category: String,
     pub title: String,
@@ -488,7 +489,7 @@ pub fn registry(conn: &Connection, run_id: i64) -> Result<Vec<RegistryView>> {
 pub fn findings(conn: &Connection, run_id: i64) -> Result<Vec<FindingView>> {
     let mut stmt = conn.prepare(
         "SELECT severity, category, title, COALESCE(detail, ''), COALESCE(subject, ''), count,
-                COALESCE(action, ''), COALESCE(fix, '')
+                COALESCE(action, ''), COALESCE(fix, ''), guide_profiles
          FROM findings WHERE run_id = ?1
          ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END,
                   -- The line that sums a group comes before the hosts in it,
@@ -498,7 +499,9 @@ pub fn findings(conn: &Connection, run_id: i64) -> Result<Vec<FindingView>> {
     )?;
     let mut rows: Vec<FindingView> = stmt
         .query_map(params![run_id], |r| {
-            Ok(FindingView {
+            let snapshot: Option<String> = r.get(8)?;
+            let mut f = FindingView {
+                targets: Vec::new(),
                 severity: r.get(0)?,
                 category: r.get(1)?,
                 title: r.get(2)?,
@@ -508,7 +511,14 @@ pub fn findings(conn: &Connection, run_id: i64) -> Result<Vec<FindingView>> {
                 action: r.get(6)?,
                 fix: r.get(7)?,
                 handled: false,
-            })
+            };
+            if !f.action.is_empty() && f.fix.is_empty() {
+                f.targets = match snapshot {
+                    Some(json) => crate::guide::decode(&json),
+                    None => crate::guide::resolve(conn, run_id, &f.category, &f.subject, &f.detail).unwrap_or_default(),
+                };
+            }
+            Ok(f)
         })?
         .filter_map(|r| r.ok())
         .collect();
@@ -831,7 +841,7 @@ mod tests {
             CREATE TABLE scan_runs (id INTEGER PRIMARY KEY, started_at INTEGER);
             CREATE TABLE findings (id INTEGER PRIMARY KEY, run_id INTEGER, severity TEXT,
                 category TEXT, title TEXT, detail TEXT, subject TEXT, count INTEGER,
-                action TEXT, fix TEXT);
+                action TEXT, fix TEXT, guide_profiles TEXT);
             CREATE TABLE fix_log (id INTEGER PRIMARY KEY, applied_at INTEGER, run_id INTEGER,
                 kind TEXT, subject TEXT, summary TEXT, details TEXT, undo TEXT, undone_at INTEGER);
 

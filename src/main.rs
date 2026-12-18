@@ -13,8 +13,10 @@
 
 mod analysis;
 mod db;
+mod finding_card;
 mod fix;
 mod gui;
+mod guide;
 mod model;
 mod profiles;
 mod report;

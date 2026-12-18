@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::model::*;
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS scan_runs (
@@ -156,7 +156,8 @@ CREATE TABLE IF NOT EXISTS findings (
     -- What the reader can do about it, and the fix the tool can carry out
     -- itself when there is one, as JSON. A fix only ever runs when asked.
     action   TEXT,
-    fix      TEXT
+    fix      TEXT,
+    guide_profiles TEXT
 );
 
 -- Every fix that was carried out, with the way back where there is one.
@@ -251,6 +252,9 @@ fn upgrade(conn: &Connection) -> Result<()> {
         let _ = conn.execute_batch("INSERT INTO urls_fts(urls_fts) VALUES('rebuild')");
     }
 
+    if conn.prepare("SELECT guide_profiles FROM findings LIMIT 0").is_err() {
+        conn.execute_batch("ALTER TABLE findings ADD COLUMN guide_profiles TEXT")?;
+    }
     // v4: findings can carry a fix the tool knows how to carry out.
     let _ = conn.execute_batch("ALTER TABLE findings ADD COLUMN fix TEXT");
     Ok(())
@@ -556,14 +560,23 @@ impl Store {
         Ok(())
     }
 
-    pub fn write_findings(&mut self, run_id: i64, findings: &[Finding]) -> Result<()> {
+    pub fn write_findings(&mut self, run_id: i64, findings: &[Finding], tagged: &[crate::guide::Target]) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO findings (run_id, severity, category, title, detail, subject, count, action, fix)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO findings (run_id, severity, category, title, detail, subject, count, action, fix, guide_profiles)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
             for f in findings {
+                let targets = if f.category == "Link tagging" && !tagged.is_empty() {
+                    crate::guide::encode(tagged)
+                } else if f.fix.is_none() && !f.action.is_empty() {
+                    crate::guide::encode(&crate::guide::resolve(
+                        &tx, run_id, &f.category, f.subject.as_deref().unwrap_or_default(), &f.detail,
+                    )?)
+                } else {
+                    "[]".to_string()
+                };
                 stmt.execute(params![
                     run_id,
                     f.severity.as_str(),
@@ -573,7 +586,8 @@ impl Store {
                     f.subject,
                     f.count,
                     f.action,
-                    f.fix
+                    f.fix,
+                    targets
                 ])?;
             }
         }

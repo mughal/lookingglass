@@ -134,9 +134,14 @@ or filter Registry to settings marked for attention.
 | **Cookies**, **Site storage**, **Extensions**, **Registry**, **Profiles** | The raw evidence behind the findings |
 | **Previous scans** | A folder per scan; open one to load it everywhere, or **All scans** to see what changed between them and to delete the ones you are done with |
 
-Clicking a finding — in the list or in **What to do** — opens it in full: what was
-found, **why it matters**, and what to do about it, with the button beside the
-explanation where there is one.
+In **Findings** and **What to do**, choose Regular, Large or Extra large text.
+Expand **Why this matters** on a card to understand the risk. Preview supported
+changes before confirming them. Choose **Manual steps** in Findings to see
+the affected profiles. Each has its own numbered guide with the browser name,
+profile folder and steps to confirm you opened the right profile. You can search
+for a profile by name. Windows settings and browser policies have separate
+instructions. Older scans may require a rescan to identify profiles. Settings names
+can vary by browser and version.
 
 The window remembers where you left it, and will not reopen off-screen if the
 monitor it was on is gone.

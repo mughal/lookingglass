@@ -1,9 +1,11 @@
-## What's new in v0.2.0
+## What's new in v0.3.0
 
-- Start with a guided privacy scan and see open findings, high priorities and scan warnings on the dashboard.
-- Search findings and Windows registry settings. Choose **Guided fixes** to see changes you can preview.
-- Desktop scans now save full history URLs and page titles only if you opt in. The scan still counts links with tracking parameters. CLI defaults are unchanged.
-- **Forget pages** now asks first and deletes saved pages only from the selected scan. This leaves browser history and other scans intact.
+- Read findings as cards in Overview and Findings. Choose Regular, Large or Extra large text and expand **Why this matters** for context.
+- Choose **Manual steps** to see affected browser profiles. Search by profile name and expand a numbered guide for the browser and profile you want to check.
+- Verify the profile folder before making changes. Windows settings and browser policies have separate instructions.
+- Preview supported fixes before confirming. The preview uses your chosen text size.
+
+Run a fresh scan after upgrading if an older finding cannot identify the affected profile.
 
 **Windows 10 or 11, 64-bit. No installer, no admin rights.** Download
 `lookingglass.exe`, put it anywhere, and run it. To remove it, delete the exe

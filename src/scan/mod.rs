@@ -156,20 +156,31 @@ pub fn run(
 
     progress("Working out findings…".into());
     // Without saved pages, compute the same totals before releasing the history.
+    let mut tagged_profiles = Vec::new();
     let tagged = (!opt.keep_urls).then(|| {
         let mut hosts = std::collections::HashSet::new();
         let mut count = 0;
-        for page in scans.iter().flat_map(|(_, scan)| &scan.history) {
-            if !crate::analysis::tracking_params_in(&page.url).is_empty() {
-                hosts.insert(&page.host);
-                count += 1;
+        for (profile, scan) in &scans {
+            let before = count;
+            for page in &scan.history {
+                if !crate::analysis::tracking_params_in(&page.url).is_empty() {
+                    hosts.insert(&page.host);
+                    count += 1;
+                }
+            }
+            if count > before {
+                tagged_profiles.push(crate::guide::Target {
+                    browser: profile.browser.clone(),
+                    key: profile.key.clone(),
+                    name: profile.display_name.clone().unwrap_or_default(),
+                });
             }
         }
         (count, hosts.len() as i64)
     });
     let findings = crate::analysis::findings(store, run_id, tagged)?;
     summary.findings = findings.len();
-    store.write_findings(run_id, &findings)?;
+    store.write_findings(run_id, &findings, &tagged_profiles)?;
 
     store.finish_run(run_id, summary.profiles, summary.warnings)?;
     summary.elapsed_ms = crate::util::now_ms() - t0;

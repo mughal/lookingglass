@@ -101,14 +101,14 @@ impl Fix {
         }
     }
 
-    pub fn button_label(&self) -> String {
+    pub fn button_label(&self) -> &'static str {
         match self {
-            Fix::Registry { .. } => "Turn it off".into(),
-            Fix::TypedUrls => "Clear them".into(),
-            Fix::SiteData { host } => format!("Clear {host}"),
-            Fix::ThirdPartyCookies => "Delete them".into(),
-            Fix::Autofill => "Clear them".into(),
-            Fix::Downloads => "Clear the list".into(),
+            Fix::Registry { .. } => "Preview setting change",
+            Fix::TypedUrls => "Preview typed URL cleanup",
+            Fix::SiteData { .. } => "Preview site data cleanup",
+            Fix::ThirdPartyCookies => "Preview cookie cleanup",
+            Fix::Autofill => "Preview autofill cleanup",
+            Fix::Downloads => "Preview download history cleanup",
         }
     }
 }
