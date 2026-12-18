@@ -155,7 +155,19 @@ pub fn run(
     store.classify_domains(&classified)?;
 
     progress("Working out findings…".into());
-    let findings = crate::analysis::findings(store, run_id)?;
+    // Without saved pages, compute the same totals before releasing the history.
+    let tagged = (!opt.keep_urls).then(|| {
+        let mut hosts = std::collections::HashSet::new();
+        let mut count = 0;
+        for page in scans.iter().flat_map(|(_, scan)| &scan.history) {
+            if !crate::analysis::tracking_params_in(&page.url).is_empty() {
+                hosts.insert(&page.host);
+                count += 1;
+            }
+        }
+        (count, hosts.len() as i64)
+    });
+    let findings = crate::analysis::findings(store, run_id, tagged)?;
     summary.findings = findings.len();
     store.write_findings(run_id, &findings)?;
 

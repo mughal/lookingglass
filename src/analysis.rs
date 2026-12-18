@@ -214,7 +214,7 @@ pub fn classify_all(
 const DAY_MS: i64 = 86_400_000;
 
 /// The findings list, most serious first.
-pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
+pub fn findings(store: &Store, run_id: i64, tagged: Option<(i64,i64)>) -> Result<Vec<Finding>> {
     let conn = &store.conn;
     let now = crate::util::now_ms();
     let mut out: Vec<Finding> = Vec::new();
@@ -716,14 +716,14 @@ pub fn findings(store: &Store, run_id: i64) -> Result<Vec<Finding>> {
 
     // 9. Tracking parameters carried in visited URLs.
     {
-        let row: Option<(i64, i64)> = conn
+        let row = tagged.or_else(|| conn
             .query_row(
                 "SELECT COUNT(*), COUNT(DISTINCT domain_id) FROM urls
                  WHERE run_id = ?1 AND tracking_params IS NOT NULL",
                 params![run_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .ok();
+            .ok());
         if let Some((count, domains)) = row {
             if count > 0 {
                 out.push(Finding {

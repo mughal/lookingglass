@@ -52,7 +52,7 @@ cd lookingglass
 cargo run --release
 ```
 
-The window opens. Press the **▶** button: a full scan of every profile takes a
+The window opens. Choose **Scan now**. A full scan of every profile takes a
 few seconds, and nothing is written to a browser or the registry by it. The
 binary is `target\release\lookingglass.exe` — copy it anywhere and run it on
 its own.
@@ -112,8 +112,17 @@ of each.
 
 ## What the app shows
 
-A toolbar across the top — scan, export, purge, what to collect, and one search
-box — with an Explorer-style pane down the left:
+Choose **Scan options** to adjust coverage. Desktop scans start with full page URLs
+and titles off. Enable **Keep full URLs** for page search. Link tagging is still
+counted with this option off. The CLI keeps URLs unless you pass `--no-urls`.
+
+**Forget pages** asks before deleting saved history URLs and titles for the
+selected scan. It leaves other scans, browser history, registry records and
+exported reports alone. This deletion has no undo.
+
+Use **Review findings** for open items, **High priority** for the most urgent
+ones, or **Guided fixes** for actions you can preview. Search within Findings
+or filter Registry to settings marked for attention.
 
 | View | |
 | --- | --- |

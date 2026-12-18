@@ -1,4 +1,4 @@
-//! The desktop app: an icon toolbar across the top, an Explorer-style
+//! The desktop app: a toolbar across the top, an Explorer-style
 //! navigation pane down the left, and the selected view filling the rest.
 //!
 //! Scanning runs on a worker thread with its own database connection, so the
@@ -7,7 +7,7 @@
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{Receiver, channel};
 
 use crate::db::Store;
 use crate::scan::{ScanOptions, ScanSummary};
@@ -63,6 +63,30 @@ enum Tab {
     History,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Review {
+    Open,
+    High,
+    Guided,
+    All,
+}
+
+impl Review {
+    fn matches(self, f: &views::FindingView, query: &str) -> bool {
+        let included = match self {
+            Self::All => true,
+            Self::Open => !f.handled,
+            Self::High => !f.handled && f.severity == "high",
+            Self::Guided => !f.handled && crate::fix::Fix::parse(&f.fix).is_some(),
+        };
+        included
+            && (query.is_empty()
+                || [&f.title, &f.category, &f.detail, &f.subject, &f.action]
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(query)))
+    }
+}
+
 enum Msg {
     Progress(String),
     Done(Result<ScanSummary, String>),
@@ -93,6 +117,9 @@ struct App {
     data: Data,
     opts: ScanOptions,
     filter: String,
+    review: Review,
+    registry_attention: bool,
+    purge_request: Option<i64>,
     trackers_only: bool,
     unvisited_only: bool,
     /// Navigation pane shown as icons only, like a collapsed Explorer pane.
@@ -209,8 +236,14 @@ impl App {
             runs: Vec::new(),
             tab: Tab::Overview,
             data: Data::default(),
-            opts: ScanOptions::default(),
+            opts: ScanOptions {
+                keep_urls: false,
+                ..Default::default()
+            },
             filter: String::new(),
+            review: Review::Open,
+            registry_attention: false,
+            purge_request: None,
             trackers_only: false,
             unvisited_only: false,
             nav_collapsed: false,
@@ -361,6 +394,9 @@ impl App {
         d.profiles = views::profiles(conn, run_id).unwrap_or_default();
         d.warnings = views::warnings(conn, run_id).unwrap_or_default();
         d.url_count = views::url_count(conn, run_id).unwrap_or(0);
+        self.filter.clear();
+        self.review = Review::Open;
+        self.registry_attention = false;
         self.data = d;
         self.run_id = Some(run_id);
         self.detail_host = None;
@@ -422,10 +458,16 @@ impl App {
                 Ok(s) => {
                     self.status = format!(
                         "Scan {} finished in {} ms: {} profiles, {} cookies, {} storage origins, {} findings.",
-                        s.run_id, s.elapsed_ms, s.profiles, s.cookie_rows, s.storage_rows, s.findings
+                        s.run_id,
+                        s.elapsed_ms,
+                        s.profiles,
+                        s.cookie_rows,
+                        s.storage_rows,
+                        s.findings
                     );
                     self.reload_runs();
                     self.load_run(s.run_id);
+                    self.tab = Tab::Overview;
                 }
                 Err(e) => self.status = format!("Scan failed: {e}"),
             }
@@ -450,9 +492,9 @@ impl App {
         }
     }
 
-    fn purge_urls(&mut self) {
+    fn purge_urls(&mut self, run: i64) {
         let Some(store) = &mut self.store else { return };
-        match store.purge_urls(None) {
+        match store.purge_urls(Some(run)) {
             Ok(n) => {
                 self.status = format!("Deleted {n} stored URLs; domain totals kept.");
                 if let Some(id) = self.run_id {
@@ -509,6 +551,21 @@ impl eframe::App for App {
         self.ui_done_dialog(ui.ctx());
         self.ui_explain_dialog(ui.ctx());
         self.ui_delete_dialog(ui.ctx());
+        if let Some(run) = self.purge_request {
+            egui::Modal::new(egui::Id::unique("remove-pages")).show(ui.ctx(), |ui| {
+                ui.set_max_width(390.0);
+                ui.heading(format!("Forget saved pages from scan {run}?"));
+                ui.label("This permanently removes page titles and full URLs from this scan in Looking Glass. Browser history, registry records, domain totals, reports and other scans stay unchanged.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() { self.purge_request = None; }
+                    if ui.button("Delete saved pages").clicked() {
+                        self.purge_request = None;
+                        self.purge_urls(run);
+                    }
+                });
+            });
+        }
 
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Overview => self.ui_overview(ui),
@@ -558,9 +615,7 @@ impl App {
                 if !p.blocked.is_empty() {
                     ui.add_space(8.0);
                     for line in &p.blocked {
-                        ui.label(
-                            egui::RichText::new(line).color(severity_color(ui, "high")),
-                        );
+                        ui.label(egui::RichText::new(line).color(severity_color(ui, "high")));
                     }
                 }
 
@@ -638,21 +693,28 @@ impl App {
         }
     }
 
-    /// Icon buttons for the actions, a search box, and the scan being viewed.
-    /// Every icon carries a tooltip, so nothing depends on recognising a glyph.
+    /// Actions and search for the selected view.
     fn ui_toolbar(&mut self, ui: &mut egui::Ui) {
-        const ICON: f32 = 19.0;
-        let button = |glyph: &str| {
-            egui::Button::new(egui::RichText::new(glyph).size(ICON))
-                .min_size(egui::vec2(38.0, 30.0))
+        let button = |label: &str| {
+            egui::Button::new(egui::RichText::new(label).size(14.0))
+                .min_size(egui::vec2(40.0, 30.0))
         };
-
         ui.add_space(5.0);
         ui.horizontal_wrapped(|ui| {
             let scanning = self.worker.is_some();
 
             if ui
-                .add_enabled(!scanning, button("\u{25B6}"))
+                .add_enabled(
+                    !scanning,
+                    egui::Button::new(
+                        egui::RichText::new(if scanning { "Scanning…" } else { "Scan now" })
+                            .color(egui::Color32::WHITE)
+                            .strong(),
+                    )
+                    .min_size(egui::vec2(100.0, 30.0))
+                    .fill(egui::Color32::from_rgb(15, 107, 105))
+                    .stroke(egui::Stroke::NONE),
+                )
                 .on_hover_text("Scan now — read every browser profile on this machine")
                 .clicked()
             {
@@ -661,7 +723,7 @@ impl App {
 
             let has_run = self.run_id.is_some();
             if ui
-                .add_enabled(has_run, button("\u{1F4C4}"))
+                .add_enabled(has_run, button("Export report"))
                 .on_hover_text("Export this scan as a standalone HTML report, and open it")
                 .clicked()
             {
@@ -669,19 +731,22 @@ impl App {
             }
 
             if ui
-                .add_enabled(self.data.url_count > 0, button("\u{1F5D1}"))
+                .add_enabled(
+                    !scanning && self.data.url_count > 0,
+                    button("Forget pages…"),
+                )
                 .on_hover_text(format!(
                     "Purge the {} stored full URLs — domain totals and findings are kept",
                     self.data.url_count
                 ))
                 .clicked()
             {
-                self.purge_urls();
+                self.purge_request = self.run_id;
             }
 
             ui.separator();
 
-            ui.menu_button(egui::RichText::new("\u{2699}").size(ICON), |ui| {
+            ui.menu_button("Scan options", |ui| {
                 ui.label(
                     egui::RichText::new("What the next scan collects")
                         .weak()
@@ -707,36 +772,30 @@ impl App {
 
             ui.separator();
 
-            // One search box for every table, rather than one per view. On
-            // the Search tab it is a query over the stored pages instead.
-            if ui
-                .add(
-                    egui::Button::new(egui::RichText::new("\u{1F50D}").size(ICON - 3.0))
-                        .frame(self.tab == Tab::Search),
-                )
-                .on_hover_text("Search page titles and URLs from this scan")
-                .clicked()
-            {
-                self.tab = Tab::Search;
-            }
-            let hint = match self.tab {
-                Tab::Cookies => "domain or cookie name",
-                Tab::Domains => "domain or operator",
-                Tab::Search => "words in a page title or URL",
-                _ => "filter",
-            };
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text(hint)
-                    .desired_width(190.0),
-            );
-            if !self.filter.is_empty()
-                && ui
-                    .small_button(egui::RichText::new("\u{2716}"))
-                    .on_hover_text("Clear the filter")
-                    .clicked()
-            {
-                self.filter.clear();
+            if matches!(
+                self.tab,
+                Tab::Findings | Tab::Registry | Tab::Cookies | Tab::Domains | Tab::Search
+            ) {
+                let hint = match self.tab {
+                    Tab::Cookies => "domain or cookie name",
+                    Tab::Domains => "domain or operator",
+                    Tab::Search => "words in a page title or URL",
+                    Tab::Findings => "Search findings",
+                    _ => "Search settings",
+                };
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text(hint)
+                        .desired_width(190.0),
+                );
+                if !self.filter.is_empty()
+                    && ui
+                        .small_button(egui::RichText::new("\u{2716}"))
+                        .on_hover_text("Clear the filter")
+                        .clicked()
+                {
+                    self.filter.clear();
+                }
             }
 
             if self.runs.len() > 1 {
@@ -779,7 +838,11 @@ impl App {
 
         // Guillemets rather than a hamburger: U+2630 is in the bundled fonts'
         // tables but did not render, and these are plain text that always will.
-        let toggle = if self.nav_collapsed { "\u{00BB}" } else { "\u{00AB}" };
+        let toggle = if self.nav_collapsed {
+            "\u{00BB}"
+        } else {
+            "\u{00AB}"
+        };
         if ui
             .selectable_label(false, egui::RichText::new(toggle).size(16.0))
             .on_hover_text(if self.nav_collapsed {
@@ -819,6 +882,9 @@ impl App {
                     });
                 }
                 if response.clicked() {
+                    if self.tab != tab {
+                        self.filter.clear();
+                    }
                     self.tab = tab;
                 }
             }
@@ -950,8 +1016,12 @@ impl App {
         let d = &self.data;
         let n = match tab {
             Tab::Overview => return None,
-            Tab::Findings => d.findings.len(),
-            Tab::Fixed => self.applied.iter().filter(|f| f.undone_at.is_none()).count(),
+            Tab::Findings => d.findings.iter().filter(|f| !f.handled).count(),
+            Tab::Fixed => self
+                .applied
+                .iter()
+                .filter(|f| f.undone_at.is_none())
+                .count(),
             Tab::Domains => d.domains.len(),
             Tab::Search => return None,
             Tab::Cookies => d.cookies.len(),
@@ -961,11 +1031,7 @@ impl App {
             Tab::Profiles => d.profiles.len(),
             Tab::History => self.runs.len(),
         };
-        if n == 0 {
-            None
-        } else {
-            Some(n as i64)
-        }
+        if n == 0 { None } else { Some(n as i64) }
     }
 }
 
@@ -977,9 +1043,13 @@ impl App {
         let storage_total: i64 = d.storage.iter().map(|s| s.size_bytes).sum();
         let visits: i64 = d.domains.iter().map(|x| x.visits).sum();
         let cross_site = d.cookies.iter().filter(|c| c.samesite == "None").count();
-        let high = d.findings.iter().filter(|f| f.severity == "high").count();
-        let medium = d.findings.iter().filter(|f| f.severity == "medium").count();
-
+        let open = d.findings.iter().filter(|f| !f.handled).count();
+        let high = d
+            .findings
+            .iter()
+            .filter(|f| Review::High.matches(f, ""))
+            .count();
+        let mut scan = false;
         let mut wanted: Option<crate::fix::Fix> = None;
         let mut explain: Option<views::FindingView> = None;
         let mut show_fixed = false;
@@ -987,12 +1057,26 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(4.0);
             if self.run_id.is_none() {
-                ui.label(
-                    "Nothing scanned yet. “Scan now” reads the browser profiles under your user \
-                     folder and a few registry values. Scanning only reads, and nothing is sent \
-                     anywhere. Changes happen only when you press a button that says what it \
-                     will change.",
-                );
+                ui.add_space(18.0);
+                ui.heading("What do your browsers remember?");
+                ui.add_space(8.0);
+                ui.label("Check the browser profiles on this Windows account and selected Windows registry settings. Results stay on this computer.");
+                ui.add_space(16.0);
+                for (title, detail) in [
+                    ("1   See what’s stored", "Find cookies, site data and extensions. Saved passwords and cards are counted only."),
+                    ("2   Review privacy concerns", "See why an item was flagged and decide whether you recognise it."),
+                    ("3   Choose what to change", "Preview supported changes before confirming. Look under Fixed for undo options.")
+                ] {
+                    egui::Frame::group(ui.style()).inner_margin(14).corner_radius(9).show(ui,|ui|{
+                        ui.set_width(ui.available_width());
+                        ui.strong(title);
+                        ui.label(detail);
+                    });
+                    ui.add_space(6.0);
+                }
+                ui.checkbox(&mut self.opts.keep_urls,"Save full page URLs and titles for search");
+                ui.label("Use Scan options to choose what to check. Scanning leaves your browsers and registry unchanged.");
+                scan = ui.add_enabled(self.worker.is_none(),egui::Button::new("Start privacy scan").min_size(egui::vec2(165.0,36.0))).clicked();
                 return;
             }
 
@@ -1007,16 +1091,32 @@ impl App {
             );
             ui.add_space(10.0);
 
+            egui::Frame::group(ui.style()).inner_margin(14).corner_radius(10).show(ui, |ui|{
+                ui.set_width(ui.available_width());
+                ui.heading(format!("{open} open findings   ·   {high} high priority"));
+                ui.label("These are clues to review. A flag alone cannot tell you whether a site misused your data.");
+                if d.info.profiles_scanned == 0 { ui.strong("No browser profiles were scanned."); }
+                if !d.warnings.is_empty() && ui.link(format!("View {} scan warnings in Profiles",d.warnings.len())).clicked(){self.tab=Tab::Profiles;}
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui|{
+                    for (label, mode) in [("Review findings",Review::Open),("High priority",Review::High),("Guided fixes",Review::Guided)]{
+                        if ui.button(label).clicked(){self.filter.clear();self.review=mode;self.tab=Tab::Findings;}
+                    }
+                });
+            });
+            ui.add_space(14.0);
+            ui.strong("What this scan recorded");
+            ui.add_space(6.0);
             let cards: Vec<(String, &str)> = vec![
                 (d.domains.len().to_string(), "domains seen"),
                 (trackers.to_string(), "tracker domains"),
-                (unvisited.to_string(), "domains never visited"),
+                (unvisited.to_string(), "no visits recorded"),
                 (d.cookies.len().to_string(), "cookies"),
                 (cross_site.to_string(), "cross-site cookies"),
                 (fmt_bytes(storage_total.max(0) as u64), "site storage"),
                 (visits.to_string(), "page visits"),
                 (d.extensions.len().to_string(), "extensions"),
-                (format!("{high} / {medium}"), "high / medium findings"),
+                (d.registry.len().to_string(), "registry settings"),
             ];
 
             // Fixed-width cards, as many per row as the window can hold.
@@ -1171,6 +1271,9 @@ impl App {
         if let Some(f) = explain {
             self.explaining = Some(f);
         }
+        if scan {
+            self.start_scan();
+        }
         if show_fixed {
             self.tab = Tab::Fixed;
         }
@@ -1181,27 +1284,27 @@ impl App {
         let mut explain: Option<views::FindingView> = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            if self.data.findings.is_empty() {
-                ui.label("No findings for this scan.");
+            ui.heading("Review findings");
+            ui.label("Start with items you don’t recognise. Guided fixes show a preview before you decide.");
+            ui.horizontal_wrapped(|ui|{
+                for (mode,label) in [(Review::Open,"Open"),(Review::High,"High priority"),(Review::Guided,"Guided fixes"),(Review::All,"All including fixed")] {
+                    ui.selectable_value(&mut self.review, mode,label);
+                }
+            });
+            let query = self.filter.trim().to_lowercase();
+            let rows: Vec<_> = self.data.findings.iter().filter(|f|self.review.matches(f,&query)).collect();
+            if rows.is_empty() {
+                ui.label(if self.run_id.is_none() {"Choose Scan now to check your browsers."} else if self.data.findings.is_empty() {"No findings recorded. Check Profiles for scan warnings."} else {"No findings match this view."});
+                if !self.data.findings.is_empty() && ui.button("Show all findings").clicked(){ self.filter.clear();self.review=Review::All; }
                 return;
             }
-            ui.add_space(2.0);
-            ui.label(
-                egui::RichText::new(
-                    "Worst first. Click one to see what the risk actually is. A host you \
-                     recognise ranks below one that nothing here can account for.",
-                )
-                .weak()
-                .small(),
-            );
             ui.add_space(8.0);
-
             // Inside a horizontal layout a column has no width of its own, so
             // the text would run off the edge instead of wrapping. Measure
             // first, and hand the column what is left after the badge.
             let text_width = (ui.available_width() - 86.0).max(260.0);
 
-            for f in &self.data.findings {
+            for f in rows {
                 let color = severity_color(ui, &f.severity);
                 ui.horizontal_top(|ui| {
                     ui.label(
@@ -1238,7 +1341,7 @@ impl App {
                             });
                         }
                         ui.add_space(5.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.small_button("\u{2139} Why this matters").clicked() {
                                 explain = Some(f.clone());
                             }
@@ -1459,8 +1562,9 @@ impl App {
             self.search_query = self.filter.clone();
             self.search_run = Some(run_id);
             self.search_hits = match &self.store {
-                Some(store) => views::search_urls(&store.conn, run_id, &self.filter, 500)
-                    .unwrap_or_default(),
+                Some(store) => {
+                    views::search_urls(&store.conn, run_id, &self.filter, 500).unwrap_or_default()
+                }
                 None => Vec::new(),
             };
         }
@@ -1624,7 +1728,14 @@ impl App {
             .column(Column::remainder())
             .header(20.0, |mut h| {
                 for label in [
-                    "Domain", "Type", "Operator", "Visits", "URLs", "Cookies", "Storage", "Last visit",
+                    "Domain",
+                    "Type",
+                    "Operator",
+                    "Visits",
+                    "URLs",
+                    "Cookies",
+                    "Storage",
+                    "Last visit",
                 ] {
                     h.col(|ui| {
                         ui.strong(label);
@@ -1646,9 +1757,7 @@ impl App {
                     row.col(|ui| {
                         let text = pretty_class(&d.classification);
                         if d.is_tracker() {
-                            ui.label(
-                                egui::RichText::new(text).color(severity_color(ui, "medium")),
-                            );
+                            ui.label(egui::RichText::new(text).color(severity_color(ui, "medium")));
                         } else {
                             ui.label(text);
                         }
@@ -1783,7 +1892,13 @@ impl App {
             .column(Column::remainder())
             .header(20.0, |mut h| {
                 for label in [
-                    "Domain", "Name", "SameSite", "Flags", "Expires", "Partitioned", "Profile",
+                    "Domain",
+                    "Name",
+                    "SameSite",
+                    "Flags",
+                    "Expires",
+                    "Partitioned",
+                    "Profile",
                 ] {
                     h.col(|ui| {
                         ui.strong(label);
@@ -1954,7 +2069,33 @@ impl App {
         );
         ui.add_space(4.0);
 
-        let rows = &self.data.registry;
+        ui.checkbox(
+            &mut self.registry_attention,
+            "Only settings marked for attention",
+        );
+        let query = self.filter.trim().to_lowercase();
+        let rows: Vec<_> = self
+            .data
+            .registry
+            .iter()
+            .filter(|r| {
+                (!self.registry_attention || r.verdict == "attention")
+                    && (query.is_empty()
+                        || [
+                            &r.value_name,
+                            &r.meaning,
+                            &r.key_path,
+                            &r.area,
+                            &r.value_data,
+                        ]
+                        .iter()
+                        .any(|v| v.to_lowercase().contains(&query)))
+            })
+            .collect();
+        if rows.is_empty() {
+            ui.label("No registry settings to display for this scan and filter.");
+            return;
+        }
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
@@ -2071,8 +2212,8 @@ impl App {
                             self.run_id = None;
                             self.data = Data::default();
                             self.search_hits.clear();
-                            self.status = "No scans left. Press the scan button to take one."
-                                .into();
+                            self.status =
+                                "No scans left. Press the scan button to take one.".into();
                         }
                     }
                 }
@@ -2084,7 +2225,9 @@ impl App {
     /// Deleting a scan throws away evidence, so it asks first and says what
     /// goes with it.
     fn ui_delete_dialog(&mut self, ctx: &egui::Context) {
-        let Some(what) = self.confirm_delete else { return };
+        let Some(what) = self.confirm_delete else {
+            return;
+        };
         let newest = self.runs.first().map(|r| r.info.id);
         let ids: Vec<i64> = match what {
             DeleteWhat::One(id) => vec![id],
@@ -2419,12 +2562,9 @@ impl App {
                         ui.add_space(4.0);
                         if undone {
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "Put back {}",
-                                    fmt_ts(f.undone_at)
-                                ))
-                                .color(severity_color(ui, "ok"))
-                                .small(),
+                                egui::RichText::new(format!("Put back {}", fmt_ts(f.undone_at)))
+                                    .color(severity_color(ui, "ok"))
+                                    .small(),
                             );
                         } else if f.undo.is_empty() {
                             ui.label(
@@ -2505,8 +2645,11 @@ fn nav_row(ui: &mut egui::Ui, row: &NavRow<'_>) -> egui::Response {
 
     let visuals = ui.visuals();
     if row.selected {
-        ui.painter()
-            .rect_filled(rect.shrink2(egui::vec2(2.0, 1.0)), 4.0, visuals.selection.bg_fill);
+        ui.painter().rect_filled(
+            rect.shrink2(egui::vec2(2.0, 1.0)),
+            4.0,
+            visuals.selection.bg_fill,
+        );
     } else if response.hovered() {
         ui.painter().rect_filled(
             rect.shrink2(egui::vec2(2.0, 1.0)),
@@ -2655,5 +2798,59 @@ fn severity_color(ui: &egui::Ui, severity: &str) -> egui::Color32 {
             }
         }
         _ => ui.visuals().weak_text_color(),
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn review_filters_respect_search_priority_and_completed_changes() {
+        let mut item = views::FindingView {
+            severity: "medium".into(),
+            category: "Privacy".into(),
+            title: "Saved forms".into(),
+            detail: String::new(),
+            subject: "Example.test".into(),
+            count: 1,
+            action: String::new(),
+            fix: String::new(),
+            handled: false,
+        };
+        assert!(Review::Open.matches(&item, "example"));
+        assert!(!Review::Open.matches(&item, "cookie"));
+        assert!(!Review::High.matches(&item, ""));
+        assert!(!Review::Guided.matches(&item, ""));
+        item.fix = crate::fix::Fix::Autofill.to_json();
+        item.severity = "high".into();
+        assert!(Review::Guided.matches(&item, "forms"));
+        assert!(Review::High.matches(&item, ""));
+        item.handled = true;
+        for mode in [Review::Open, Review::High, Review::Guided] {
+            assert!(!mode.matches(&item, ""));
+        }
+        assert!(Review::All.matches(&item, "privacy"));
+    }
+
+    #[test]
+    fn forgetting_pages_preserves_other_scans_and_their_search_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().join("audit.db"), dir.path().join("window"));
+        assert!(!app.opts.keep_urls);
+        let store = app.store.as_mut().unwrap();
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO domains(id,host) VALUES(1,'example.test');
+            INSERT INTO urls(run_id,profile_id,domain_id,url,title) VALUES
+            (1,1,1,'https://example.test/a','first'),(2,1,1,'https://example.test/b','second');
+            INSERT INTO urls_fts(urls_fts) VALUES('rebuild');",
+            )
+            .unwrap();
+        app.purge_urls(1);
+        let conn = &app.store.as_ref().unwrap().conn;
+        assert_eq!(views::url_count(conn, 1).unwrap(), 0);
+        assert_eq!(views::search_urls(conn, 2, "second", 10).unwrap().len(), 1);
     }
 }
